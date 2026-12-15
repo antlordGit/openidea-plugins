@@ -1,0 +1,12 @@
+[package]
+name = "czw-git-commit"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", rev = "4680b6da000d9e6c53e4de5fedbc5c45e4dcc389" }
+serde_json = "1"
+url = "2"

@@ -1,0 +1,1613 @@
+//! 智能体会话：右侧边栏的会话面板。
+//!
+//! 用户配置若干 CLI 智能体（名称、命令、参数，例如 claude /
+//! --dangerously-skip-permissions）；点 + 选中一个智能体后，插件在主体编辑器区域打开
+//! 一个 Web Tab，页面内部实例化一个 PTY 并立即启动命令，同时在面板里记录一条会话。
+//! 会话按项目隔离：每个项目根目录一个存储桶。
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use openidea_plugin::host;
+use openidea_plugin::views::{
+    Body, Button, TabPlacement, View, ViewEvent, Viewport, Views, WebTab, WebTabPatch,
+};
+use openidea_plugin::{
+    Error, Event, Invocation, NotificationLevel, PickItem, Plugin, register_plugin,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// 视图、配置对话框与存储键。
+const VIEW: &str = "agent-sessions";
+const DIALOG: &str = "agents-settings";
+const AGENTS_KEY: &str = "agents";
+const SESSIONS_PREFIX: &str = "sessions:";
+/// 新会话的标题；主体区域标签页只显示这个纯标题。
+const NEW_TITLE: &str = "新会话";
+/// 每个会话对应一个主体区域 Web Tab；页面内部只持有这一个 PTY。
+const WEB_TAB_ID: &str = "agent-terminal";
+/// 监听运行中终端的定时器 id。
+const WATCH_TIMER: &str = "watch";
+/// claude 把 `/rename` 的结果写在 <slug>/<会话 id>/custom-title.json。
+const CLAUDE_TITLE: &str = "sed -n 's/.*\"customTitle\"[^\"]*\"\\([^\"]*\\)\".*/\\1/p' ~/.claude/projects/{slug}/{sid}/custom-title.json 2>/dev/null | head -1";
+/// codebuddy 是同源的格式，只是目录不同。
+const CODEBUDDY_TITLE: &str = "sed -n 's/.*\"customTitle\"[^\"]*\"\\([^\"]*\\)\".*/\\1/p' ~/.codebuddy/projects/{bare}/{sid}/custom-title.json 2>/dev/null | head -1";
+
+/// 内置的智能体识别：按命令名找到「取会话 id 的命令」和「恢复参数」。
+/// 会话 id 由智能体自己分配，插件只负责去它的存储里取，不写死、不配置。
+struct AgentProfile {
+    /// 输出最后一行是会话 id 的 shell 命令，支持 {slug} / {bare} / {root}。
+    id_command: &'static str,
+    /// 重启已停止会话时的参数模板，{id} 换成拿到的会话 id。
+    resume_args: &'static str,
+    /// 读智能体当前会话标题的 shell 命令（stdout 最后一行），不支持就是 None。
+    title_command: Option<&'static str>,
+}
+
+/// 按命令名识别智能体，返回内置的 id 命令与恢复参数；不认识的返回 None（只能按原命令重启）。
+fn profile_for(program: &str) -> Option<AgentProfile> {
+    let file = program.rsplit(['/', '\\']).next()?.trim();
+    let file = file
+        .strip_suffix(".exe")
+        .or_else(|| file.strip_suffix(".cmd"))
+        .unwrap_or(file);
+    match file.to_ascii_lowercase().as_str() {
+        "claude" | "claude-code" => Some(AgentProfile {
+            id_command: "for f in $(ls -t ~/.claude/projects/{slug}/*.jsonl 2>/dev/null); do echo \"$(stat -f %m \"$f\" 2>/dev/null || stat -c %Y \"$f\") $(basename \"$f\" .jsonl)\"; done",
+            resume_args: "--resume {id}",
+            title_command: Some(CLAUDE_TITLE),
+        }),
+        "codebuddy" | "codebuddy-code" => Some(AgentProfile {
+            id_command: "for f in $(ls -t ~/.codebuddy/projects/{bare}/*.jsonl 2>/dev/null); do echo \"$(stat -f %m \"$f\" 2>/dev/null || stat -c %Y \"$f\") $(basename \"$f\" .jsonl)\"; done",
+            resume_args: "-r {id}",
+            title_command: Some(CODEBUDDY_TITLE),
+        }),
+        "codex" => Some(AgentProfile {
+            id_command: "for f in $(ls -t ~/.codex/sessions/*/*/*/rollout-*.jsonl 2>/dev/null); do echo \"$(stat -f %m \"$f\" 2>/dev/null || stat -c %Y \"$f\") $(echo \"$f\" | sed -E 's/.*-([0-9a-f-]{36})\\.jsonl$/\\1/')\"; done",
+            resume_args: "resume {id}",
+            title_command: None,
+        }),
+        "mcode" => Some(AgentProfile {
+            id_command: "for f in $(ls -t ~/.minimax/v2/sessions/*/*/*/*/manifest.json 2>/dev/null | head -40); do t=$(sed -n 's/.*\"sessionId\"[^\"]*\"\\([^\"]*\\)\".*/\\1/p' \"$f\" | head -1); [ -n \"$t\" ] && echo \"$(stat -f %m \"$f\" 2>/dev/null || stat -c %Y \"$f\") $t\"; done",
+            resume_args: "--session {id}",
+            title_command: None,
+        }),
+        _ => None,
+    }
+}
+
+/// 面板页里等待注入数据的占位符。
+const DATA_SLOT: &str = "/*__PANEL_DATA__*/";
+const PANEL_HTML: &str = include_str!("../web/panel.html");
+
+/// 一个可启动的 CLI 智能体。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Agent {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    command: String,
+    /// 用户原样填写的参数串，启动时按 shell 规则拆分。
+    #[serde(default)]
+    args: String,
+    /// 插件包内的相对 SVG 图标路径，例如 `icons/claude.svg`。
+    #[serde(default)]
+    icon: String,
+}
+
+/// Web Tab 页面启动参数。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct TerminalTabParams {
+    session_id: String,
+    program: String,
+    args: Vec<String>,
+    title: String,
+    shells: Vec<String>,
+}
+
+/// 面板里的一条会话，按项目存储。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Session {
+    id: String,
+    /// 列表里的标题，固定为「新会话」。
+    title: String,
+    /// 智能体显示名。
+    #[serde(default)]
+    agent: String,
+    /// 创建会话时使用的插件包内 SVG 图标路径。
+    #[serde(default)]
+    icon: String,
+    #[serde(default)]
+    command: String,
+    #[serde(default)]
+    args: String,
+    /// 创建时间（Unix 毫秒），面板里显示在标题下方。
+    #[serde(default)]
+    created_ms: u64,
+    /// true 表示正在运行，false 表示已停止。
+    #[serde(default)]
+    running: bool,
+    /// 终端会话键：重新用同一个键打开会聚焦已有终端。
+    #[serde(default)]
+    key: String,
+    /// 宿主给这个终端窗口的操作 id（open_terminal_session 的返回值），唯一标识它。
+    #[serde(default)]
+    op: String,
+    /// 插件为这次会话生成的 CLI 会话 id（--session-id 传进去的那一个）。
+    #[serde(default)]
+    sid: String,
+}
+
+#[derive(Default)]
+pub struct AgentPanel {
+    last_sync_ms: u64,
+}
+
+impl Plugin for AgentPanel {
+    fn run_command(
+        &mut self,
+        id: &str,
+        ctx: &Invocation,
+        _arg: Option<&str>,
+    ) -> Result<Option<String>, Error> {
+        match id {
+            "new" => {
+                self.pick_agent(ctx)?;
+                Ok(None)
+            }
+            "configure" => {
+                host::reveal_view(DIALOG)?;
+                Ok(None)
+            }
+            "open" => {
+                host::reveal_view(VIEW)?;
+                Ok(None)
+            }
+            other => Err(Error::NotFound(other.into())),
+        }
+    }
+
+    fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
+        let mut changed = false;
+        for event in events {
+            if let Event::Timer(id) = event {
+                if id == WATCH_TIMER {
+                    let renamed = sync_titles(ctx);
+                    if renamed {
+                        push_sessions(ctx);
+                    }
+                    watch_running_sessions(ctx);
+                }
+                continue;
+            }
+            let Event::Other { kind, data } = event else {
+                continue;
+            };
+            if kind == "tab-closed" {
+                if let Some(key) = json_string_field(data, "key") {
+                    changed |= mark_session_stopped(ctx, &key);
+                }
+            } else if kind == "tab-message" {
+                let Some(key) = json_string_field(data, "key") else {
+                    continue;
+                };
+                let Some(text) = json_string_field(data, "text") else {
+                    continue;
+                };
+                if let Ok(message) = serde_json::from_str::<Value>(&text)
+                    && message["op"].as_str() == Some("session-exit")
+                {
+                    changed |= mark_session_stopped(ctx, &key);
+                }
+            }
+        }
+        if changed {
+            push_sessions(ctx);
+        }
+        watch_running_sessions(ctx);
+    }
+}
+
+/// Web Tab 自己拥有 PTY；页面发出退出消息或标签被用户关闭时更新面板状态。
+fn mark_session_stopped(ctx: &Invocation, key: &str) -> bool {
+    let mut sessions = load_sessions(ctx);
+    let Some(session) = sessions.iter_mut().find(|s| s.key == key) else {
+        return false;
+    };
+    if !session.running {
+        return false;
+    }
+    session.running = false;
+    let _ = save_sessions(ctx, &sessions);
+    true
+}
+
+/// 从宿主事件的 JSON 中读取字符串字段。
+fn json_string_field(data: &str, field: &str) -> Option<String> {
+    serde_json::from_str::<Value>(data)
+        .ok()?
+        .get(field)?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// 兼容 Web Tab 模式：没有原生 terminal key 可探活，运行状态由页面事件维护。
+fn reconcile_sessions(_ctx: &Invocation) -> bool {
+    false
+}
+
+/// 有运行中的会话就低频同步标题；PTY 的存活由 Web Tab 事件维护。
+fn watch_running_sessions(ctx: &Invocation) {
+    if load_sessions(ctx).iter().any(|session| session.running) {
+        let _ = host::schedule(WATCH_TIMER, 4_000);
+    }
+}
+
+impl Views for AgentPanel {
+    fn render(
+        &mut self,
+        view: &str,
+        _viewport: Option<Viewport>,
+        ctx: &Invocation,
+    ) -> Result<View, Error> {
+        if view == DIALOG {
+            // 配置对话框是 web 页，框架不会问这里；旧宿主万一问了也不报错。
+            return Ok(View::message(""));
+        }
+        if view != VIEW {
+            return Err(Error::NotFound(view.into()));
+        }
+        // 打开面板时先核对一次：终端已经不在的会话不该还显示“运行中”。
+        reconcile_sessions(ctx);
+        sync_titles(ctx);
+        let data = panel_data(ctx);
+        let html = PANEL_HTML.replace(DATA_SLOT, &script_json(&data.to_string()));
+        Ok(View::new(Body::Html(html))
+            .button(Button::new("configure", "配置智能体").icon("settings"))
+            .button(Button::new("refresh", "刷新").icon("refresh"))
+            .button(Button::new("select-all", "全选"))
+            .button(Button::new("new", "新建会话").icon("plus")))
+    }
+
+    fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
+        match view {
+            VIEW => match event {
+                ViewEvent::Button(button) if button == "new" => self.pick_agent(ctx),
+                ViewEvent::Button(button) if button == "configure" => host::reveal_view(DIALOG),
+                ViewEvent::Button(button) if button == "refresh" => {
+                    push_sessions(ctx);
+                    Ok(())
+                }
+                ViewEvent::Button(button) if button == "select-all" => {
+                    // 选中状态在面板页里，让它自己全选/取消全选。
+                    let _ = host::post_view_message(VIEW, r#"{"op":"select-all"}"#);
+                    Ok(())
+                }
+                ViewEvent::Message(text) => self.panel_message(&text, ctx),
+                _ => Ok(()),
+            },
+            DIALOG => match event {
+                ViewEvent::Message(text) => dialog_message(&text),
+                _ => Ok(()),
+            },
+            _ => Err(Error::NotFound(view.into())),
+        }
+    }
+}
+
+impl AgentPanel {
+    /// + 号：列出已配置的智能体，选一个就开终端启动。
+    fn pick_agent(&mut self, ctx: &Invocation) -> Result<(), Error> {
+        let agents = load_agents();
+        if agents.is_empty() {
+            host::notify(
+                NotificationLevel::Info,
+                "智能体会话",
+                "还没有配置智能体。先添加名称、命令和参数，例如 claude 和 --dangerously-skip-permissions。",
+            );
+            return host::reveal_view(DIALOG);
+        }
+        let items: Vec<PickItem> = agents
+            .iter()
+            .map(|agent| {
+                let line = command_line(&agent.command, &parse_args(&agent.args));
+                PickItem::new(&agent.id, &agent.name).description(&line)
+            })
+            .collect();
+        let Some(chosen) = host::pick("选择智能体", &items)? else {
+            return Ok(());
+        };
+        let Some(agent) = agents.into_iter().find(|agent| agent.id == chosen) else {
+            return Ok(());
+        };
+        self.launch(&agent, ctx)
+    }
+
+    /// 开一个终端并立即启动该智能体，然后在面板里加一条会话。
+    fn launch(&mut self, agent: &Agent, ctx: &Invocation) -> Result<(), Error> {
+        if ctx.project().is_none() {
+            return Err("请先打开一个项目，再启动智能体会话。".into());
+        }
+        // 会话 id 由智能体分配，插件事后按「id 命令」去它的存储里取。
+        let args = parse_args(&agent.args);
+        let id = new_id();
+        let key = format!("agent-{id}");
+        let op = open_agent_terminal(&key, NEW_TITLE, &agent.command, &args, &agent.icon)?;
+
+        let mut sessions = load_sessions(ctx);
+        sessions.push(Session {
+            id,
+            title: NEW_TITLE.to_owned(),
+            agent: agent.name.clone(),
+            icon: agent.icon.clone(),
+            command: agent.command.clone(),
+            args: agent.args.clone(),
+            created_ms: now_ms(),
+            running: true,
+            key: key.clone(),
+            op,
+            sid: String::new(),
+        });
+        save_sessions(ctx, &sessions)?;
+        push_sessions(ctx);
+        watch_running_sessions(ctx);
+        Ok(())
+    }
+
+    /// 点会话：定位到它的终端。同一个键重新打开会聚焦正在运行的终端；
+    /// 已经退出的终端会按原来的命令重新启动。
+    fn focus_session(&mut self, id: &str, ctx: &Invocation) -> Result<(), Error> {
+        let mut sessions = load_sessions(ctx);
+        let Some(index) = sessions.iter().position(|session| session.id == id) else {
+            return Ok(());
+        };
+        let session = sessions[index].clone();
+        let tab = session_tab_title(&session);
+        // 已停止：先想办法拿到它自己的会话 id，用来恢复历史对话；
+        // 拿不到就不带 --resume，先问一句要不要重新开一个新会话。
+        let mut fresh_start = false;
+        let args = if session.running {
+            parse_args(&session.args)
+        } else if let Some(profile) = profile_for(&session.command) {
+            if sessions[index].sid.is_empty()
+                && let Some(root) = project_root(ctx)
+            {
+                let claimed = claimed_sids(&sessions, Some(index));
+                if let Some(sid) = resolve_sid(
+                    profile.id_command,
+                    &root,
+                    &claimed,
+                    sessions[index].created_ms,
+                ) {
+                    sessions[index].sid = sid;
+                }
+            }
+            if sessions[index].sid.is_empty() {
+                let question = format!(
+                    "找不到「{} · {}」的会话 id，无法恢复历史对话。\n是否重新开启一个新的会话？",
+                    session.title, session.agent
+                );
+                if !host::confirm("无法恢复历史对话", &question)? {
+                    return Ok(());
+                }
+                fresh_start = true;
+                sessions[index].sid.clear();
+                parse_args(&session.args)
+            } else {
+                with_id(profile.resume_args, &sessions[index].sid)
+            }
+        } else {
+            parse_args(&session.args)
+        };
+        // 同一个 key 重新打开：宿主会聚焦已有终端；终端已退出才会新起一个。
+        let configured_agents = load_agents();
+        let icon = effective_session_icon(&session, &configured_agents);
+        let op = open_agent_terminal(&session.key, &tab, &session.command, &args, &icon)?;
+        if !session.running || session.op != op || fresh_start {
+            sessions[index].running = true;
+            sessions[index].op = op;
+            save_sessions(ctx, &sessions)?;
+            push_sessions(ctx);
+            watch_running_sessions(ctx);
+        }
+        Ok(())
+    }
+
+    /// 改标题：存下来，并在它正在运行的终端里执行 `/rename 新标题`，让智能体自己也改名。
+    fn rename_session(&mut self, id: &str, title: &str, ctx: &Invocation) -> Result<(), Error> {
+        let Some(title) = clean_title(title) else {
+            return Ok(());
+        };
+        let mut sessions = load_sessions(ctx);
+        let Some(index) = sessions.iter().position(|session| session.id == id) else {
+            return Ok(());
+        };
+        if sessions[index].title == title {
+            return Ok(());
+        }
+        sessions[index].title = title.clone();
+        let tab_title = session_tab_title(&sessions[index]);
+        let _ = host::update_web_tab(
+            WEB_TAB_ID,
+            &sessions[index].key,
+            &WebTabPatch {
+                title: Some(tab_title),
+                ..Default::default()
+            },
+        );
+        save_sessions(ctx, &sessions)?;
+        if sessions[index].running {
+            // Web Tab 页面转发到它唯一拥有的 PTY。
+            let message =
+                json!({ "op": "input", "data": format!("/rename {title}\r") }).to_string();
+            let _ = host::post_tab_message(WEB_TAB_ID, &sessions[index].key, &message);
+        }
+        push_sessions(ctx);
+        Ok(())
+    }
+
+    /// 关闭选中的 Web Tab。每个标签页拥有自己的 PTY，宿主会在关闭标签时立即销毁它，
+    /// 因此批量关闭不再需要聚焦、等待、重试，也不会把确认框延迟到下一个终端。
+    fn queue_terminal_closes(&mut self, sessions: &[Session]) {
+        for session in sessions.iter().filter(|session| session.running) {
+            let _ = host::close_web_tab(WEB_TAB_ID, &session.key);
+        }
+    }
+
+    /// 批量关闭选中的会话：确认一次，逐个终止终端并删除记录。
+    fn remove_sessions(&mut self, ids: &[String], ctx: &Invocation) -> Result<(), Error> {
+        let sessions = load_sessions(ctx);
+        let targets: Vec<Session> = sessions
+            .iter()
+            .filter(|session| ids.iter().any(|id| id == &session.id))
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let running = targets.iter().filter(|session| session.running).count();
+        let question = if running > 0 {
+            format!(
+                "关闭选中的 {} 个会话并删除？\n其中 {} 个正在运行，会先终止并关闭它们的终端。",
+                targets.len(),
+                running
+            )
+        } else {
+            format!("关闭选中的 {} 个会话并删除？", targets.len())
+        };
+        if !host::confirm("关闭选中的会话", &question)? {
+            return Ok(());
+        }
+        self.queue_terminal_closes(&targets);
+        let kept: Vec<Session> = sessions
+            .into_iter()
+            .filter(|session| !ids.iter().any(|id| id == &session.id))
+            .collect();
+        save_sessions(ctx, &kept)?;
+        push_sessions(ctx);
+        Ok(())
+    }
+
+    /// 清空当前项目的全部会话：确认一次，终止仍在运行的终端并删除所有记录。
+    fn clear_sessions(&mut self, ctx: &Invocation) -> Result<(), Error> {
+        let sessions = load_sessions(ctx);
+        if sessions.is_empty() {
+            return Ok(());
+        }
+        let running = sessions.iter().filter(|session| session.running).count();
+        let question = if running > 0 {
+            format!(
+                "清空当前项目的全部 {} 个会话？\n其中 {} 个正在运行，会先终止并关闭它们的终端。",
+                sessions.len(),
+                running
+            )
+        } else {
+            format!("清空当前项目的全部 {} 个会话？", sessions.len())
+        };
+        if !host::confirm("清空所有会话", &question)? {
+            return Ok(());
+        }
+        self.queue_terminal_closes(&sessions);
+        save_sessions(ctx, &[])?;
+        push_sessions(ctx);
+        Ok(())
+    }
+
+    /// 关闭一条会话：先问一次，确认后删记录，并把它的终端终止、标签关掉。
+    fn remove_session(&mut self, id: &str, ctx: &Invocation) -> Result<(), Error> {
+        let mut sessions = load_sessions(ctx);
+        let Some(index) = sessions.iter().position(|session| session.id == id) else {
+            return Ok(());
+        };
+        let session = sessions[index].clone();
+        let question = if session.running {
+            format!(
+                "关闭「{} · {}」并删除这条会话？\n确认后会终止它正在运行的终端，并关闭终端标签页。",
+                session.title, session.agent
+            )
+        } else {
+            format!(
+                "关闭「{} · {}」并删除这条会话？\n它的终端已经停止，只删除列表里的记录。",
+                session.title, session.agent
+            )
+        };
+        if !host::confirm("关闭会话", &question)? {
+            return Ok(());
+        }
+
+        if session.running {
+            self.queue_terminal_closes(std::slice::from_ref(&session));
+        }
+        sessions.remove(index);
+        save_sessions(ctx, &sessions)?;
+        push_sessions(ctx);
+        Ok(())
+    }
+
+    /// 面板页发来的消息：激活会话、移除会话、新建、打开配置。
+    fn panel_message(&mut self, text: &str, ctx: &Invocation) -> Result<(), Error> {
+        let Ok(message) = serde_json::from_str::<Value>(text) else {
+            return Ok(());
+        };
+        let id = message["id"].as_str().unwrap_or_default();
+        match message["op"].as_str().unwrap_or_default() {
+            "activate" => self.focus_session(id, ctx),
+            "remove" => self.remove_session(id, ctx),
+            "removeMany" => {
+                let ids: Vec<String> = message["ids"]
+                    .as_array()
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|value| value.as_str().map(str::to_owned))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                self.remove_sessions(&ids, ctx)
+            }
+            "clearAll" => self.clear_sessions(ctx),
+            "rename" => {
+                let title = message["title"].as_str().unwrap_or_default();
+                self.rename_session(id, title, ctx)
+            }
+            "sync" => {
+                // 面板定时来核对：终端是否还活着、终端里是否 /rename 过。
+                // 限流：两次同步至少隔 400ms，避免堆积起来让后面的确认框排很久。
+                let now = now_ms();
+                if now.saturating_sub(self.last_sync_ms) < 400 {
+                    return Ok(());
+                }
+                self.last_sync_ms = now;
+                let stopped = reconcile_sessions(ctx);
+                let renamed = sync_titles(ctx);
+                if stopped || renamed {
+                    push_sessions(ctx);
+                }
+                watch_running_sessions(ctx);
+                Ok(())
+            }
+            "new" => self.pick_agent(ctx),
+            "configure" => host::reveal_view(DIALOG),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// 配置对话框：读取当前配置、保存编辑结果。
+fn dialog_message(text: &str) -> Result<(), Error> {
+    let Ok(message) = serde_json::from_str::<Value>(text) else {
+        return Ok(());
+    };
+    match message["op"].as_str().unwrap_or_default() {
+        "load" => post_dialog_state(""),
+        "save" => {
+            let Some(list) = message["agents"].as_array() else {
+                return post_dialog_state("");
+            };
+            let mut agents: Vec<Agent> = Vec::new();
+            for (index, item) in list.iter().enumerate() {
+                let name = item["name"].as_str().unwrap_or_default().trim();
+                let command = item["command"].as_str().unwrap_or_default().trim();
+                let args = item["args"].as_str().unwrap_or_default().trim();
+                let icon = item["icon"].as_str().unwrap_or_default().trim();
+
+                if name.is_empty() && command.is_empty() {
+                    continue;
+                }
+                if name.is_empty() {
+                    return post_dialog_error(&format!("第 {} 个智能体缺少名称。", index + 1));
+                }
+                if command.is_empty() {
+                    return post_dialog_error(&format!("智能体「{name}」缺少命令。"));
+                }
+                if !icon.is_empty() && !is_svg_icon_path(icon) {
+                    return post_dialog_error(&format!(
+                        "智能体「{name}」的图标必须是插件包内的相对 .svg 路径，例如 icons/claude.svg。"
+                    ));
+                }
+                if agents.iter().any(|agent| agent.name == name) {
+                    return post_dialog_error(&format!("智能体名称「{name}」重复了。"));
+                }
+                let existing = item["id"].as_str().unwrap_or_default().trim();
+                let id = if existing.is_empty() {
+                    new_id()
+                } else {
+                    existing.to_owned()
+                };
+                agents.push(Agent {
+                    id,
+                    name: name.to_owned(),
+                    command: command.to_owned(),
+                    args: args.to_owned(),
+                    icon: icon.to_owned(),
+                });
+            }
+            save_agents(&agents)?;
+            post_dialog_state("已保存")?;
+            // 面板上的智能体数量跟着变。
+            host::refresh_view(VIEW);
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// 在主体编辑器区域打开一个 Web Tab；页面内部恰好创建一个 PTY。
+/// 同一个 key 再次调用只会聚焦原来的窗口，不会创建第二个终端实例。
+fn open_agent_terminal(
+    key: &str,
+    title: &str,
+    program: &str,
+    args: &[String],
+    icon: &str,
+) -> Result<String, Error> {
+    let program = program.trim();
+    if program.is_empty() {
+        return Err("智能体的命令不能为空。".into());
+    }
+    let params = serde_json::to_string(&TerminalTabParams {
+        session_id: key.to_owned(),
+        program: program.to_owned(),
+        args: args.to_vec(),
+        title: title.to_owned(),
+        shells: shells().iter().map(|s| (*s).to_owned()).collect(),
+    })
+    .map_err(|error| Error::Invalid(error.to_string()))?;
+    host::open_web_tab(&WebTab {
+        tab_id: WEB_TAB_ID.to_owned(),
+        key: key.to_owned(),
+        title: title.to_owned(),
+        icon: Some(if icon.trim().is_empty() {
+            "terminal".to_owned()
+        } else {
+            icon.trim().to_owned()
+        }),
+        icon_data: None,
+        params: Some(params),
+        badge: None,
+        badge_tooltip: None,
+        focus: true,
+        placement: TabPlacement::Active,
+    })?;
+    // Web Tabs 没有原生 terminal operation id；key 就是唯一实例标识。
+    Ok(String::new())
+}
+
+/// 编辑器标签的标题：只显示用户可读的纯会话标题。
+fn session_tab_title(session: &Session) -> String {
+    if session.title.trim().is_empty() {
+        NEW_TITLE.to_owned()
+    } else {
+        session.title.trim().to_owned()
+    }
+}
+
+/// 面板里的会话短号：用 id 的哈希取 4 位十六进制。
+/// （id 是"毫秒时间戳 + 计数器"，直接取前几位在同一时间段内会撞号。）
+fn short_id(id: &str) -> String {
+    format!("{:04x}", fnv1a(id.as_bytes()) as u16)
+}
+
+/// 返回会话实际使用的 SVG 图标；兼容旧会话记录中缺少 icon 字段的情况。
+fn effective_session_icon(session: &Session, agents: &[Agent]) -> String {
+    if !session.icon.trim().is_empty() {
+        return session.icon.trim().to_owned();
+    }
+    agents
+        .iter()
+        .find(|agent| agent.name == session.agent)
+        .map(|agent| agent.icon.trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// 退回 shell 时依次尝试的 shell（没授权的会被跳过）。
+fn shells() -> &'static [&'static str] {
+    &["zsh", "bash", "sh", "pwsh", "powershell"]
+}
+
+/// 渲染/推送面板数据：会话列表、智能体数量、项目名。
+fn panel_data(ctx: &Invocation) -> Value {
+    let mut sessions = load_sessions(ctx);
+    // 最新的会话排在最前面。
+    sessions.sort_by(|a, b| {
+        b.created_ms
+            .cmp(&a.created_ms)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    let agents = load_agents();
+    let root = project_root(ctx);
+    json!({
+        "sessions": sessions
+            .iter()
+            .map(|session| json!({
+                "id": session.id,
+                "title": session.title,
+                "agent": session.agent,
+                "icon": effective_session_icon(session, &agents),
+                "createdAt": session.created_ms,
+                "running": session.running,
+                "short": short_id(&session.id),
+            }))
+            .collect::<Vec<_>>(),
+        "agentCount": agents.len(),
+        "project": root.as_deref().map(project_name).unwrap_or_default(),
+    })
+}
+
+/// 把最新的会话数据推给面板页，不重建整个视图（搜索框和滚动位置都还在）。
+fn push_sessions(ctx: &Invocation) {
+    let data = panel_data(ctx);
+    let _ = host::post_view_message(VIEW, &json!({ "op": "data", "data": data }).to_string());
+}
+
+/// 配置对话框的状态回执。
+fn post_dialog_state(status: &str) -> Result<(), Error> {
+    let agents: Vec<Value> = load_agents()
+        .iter()
+        .map(|agent| {
+            json!({
+                "id": agent.id,
+                "name": agent.name,
+                "command": agent.command,
+                "args": agent.args,
+                "icon": agent.icon,
+            })
+        })
+        .collect();
+    host::post_view_message(
+        DIALOG,
+        &json!({ "op": "state", "status": status, "agents": agents }).to_string(),
+    )
+}
+
+fn post_dialog_error(message: &str) -> Result<(), Error> {
+    host::post_view_message(
+        DIALOG,
+        &json!({ "op": "error", "message": message }).to_string(),
+    )
+}
+
+/// 当前窗口项目的根目录；没有项目或没有 project.read 时为空。
+fn project_root(ctx: &Invocation) -> Option<String> {
+    ctx.project()
+        .and_then(|project| project.root().ok())
+        .filter(|root| !root.trim().is_empty())
+}
+
+/// 会话按项目隔离：键由项目根目录算出，换项目就换一桶。
+fn bucket_key(root: Option<&str>) -> String {
+    match root {
+        Some(root) => format!("{SESSIONS_PREFIX}{:016x}", fnv1a(root.as_bytes())),
+        None => format!("{SESSIONS_PREFIX}no-project"),
+    }
+}
+
+fn load_agents() -> Vec<Agent> {
+    host::storage::get(AGENTS_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Vec<Agent>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_agents(agents: &[Agent]) -> Result<(), Error> {
+    let raw = serde_json::to_string(agents).map_err(|error| Error::Invalid(error.to_string()))?;
+    host::storage::set(AGENTS_KEY, &raw)
+}
+
+fn load_sessions(ctx: &Invocation) -> Vec<Session> {
+    let root = project_root(ctx);
+    let key = bucket_key(root.as_deref());
+    host::storage::get(&key)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Vec<Session>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_sessions(ctx: &Invocation, sessions: &[Session]) -> Result<(), Error> {
+    let root = project_root(ctx);
+    let key = bucket_key(root.as_deref());
+    let raw = serde_json::to_string(sessions).map_err(|error| Error::Invalid(error.to_string()))?;
+    host::storage::set(&key, &raw)
+}
+
+/// 按 shell 规则拆分参数：空白分开，单/双引号保留空格，反斜杠转义。
+fn parse_args(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut started = false;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else if ch == '\\' && q == '"' {
+                    escaped = true;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    started = true;
+                }
+                '\\' => {
+                    escaped = true;
+                    started = true;
+                }
+                c if c.is_whitespace() => {
+                    if started {
+                        args.push(std::mem::take(&mut current));
+                        started = false;
+                    }
+                }
+                c => {
+                    current.push(c);
+                    started = true;
+                }
+            },
+        }
+    }
+    if started {
+        args.push(current);
+    }
+    args
+}
+
+/// 命令行文本：给选择列表当说明，也用于退回 shell 时输入。
+fn command_line(program: &str, args: &[String]) -> String {
+    let mut line = shell_quote(program.trim());
+    for arg in args {
+        line.push(' ');
+        line.push_str(&shell_quote(arg));
+    }
+    line
+}
+
+fn shell_quote(token: &str) -> String {
+    let safe = !token.is_empty()
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:=@+,%".contains(c));
+    if safe {
+        token.to_owned()
+    } else {
+        format!("'{}'", token.replace('\'', "'\\''"))
+    }
+}
+
+fn project_name(root: &str) -> String {
+    root.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(root)
+        .to_owned()
+}
+
+/// 嵌进 script 标签的 JSON：把能提前结束脚本或换行的字符转义掉。
+fn script_json(json: &str) -> String {
+    json.replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+/// 把模板里的 `{id}` 换成真实的会话 id，再按 shell 规则拆分。
+fn with_id(template: &str, sid: &str) -> Vec<String> {
+    parse_args(&template.replace("{id}", sid))
+}
+
+/// 跑智能体自己的「id 命令」，取它输出的最后一行当会话 id。
+/// 用已授权的 shell 读智能体的存储，不给插件额外申请 fs.read。
+/// 已经被别的会话占用的会话 id（跳过 `except` 这一条）。
+fn claimed_sids(sessions: &[Session], except: Option<usize>) -> Vec<String> {
+    sessions
+        .iter()
+        .enumerate()
+        .filter(|(index, session)| Some(*index) != except && !session.sid.is_empty())
+        .map(|(_, session)| session.sid.clone())
+        .collect()
+}
+
+/// 从命令输出（`<修改时间秒> <会话 id>`，最新在前）里挑第一个：
+/// 有效、没被别的会话占用、而且文件是在这个会话创建之后才写的。
+fn resolve_sid(template: &str, root: &str, claimed: &[String], created_ms: u64) -> Option<String> {
+    let output = run_agent_command(template, root, "")?;
+    pick_unclaimed(&output, claimed, created_ms)
+}
+
+fn pick_unclaimed(output: &str, claimed: &[String], created_ms: u64) -> Option<String> {
+    output.lines().find_map(|line| {
+        let (modified, id) = line.trim().split_once(char::is_whitespace)?;
+        let modified_ms = modified.parse::<u64>().ok()?.saturating_mul(1000);
+        // 比会话创建时间还早的文件是别的旧会话留下的，不能要。
+        if modified_ms.saturating_add(2_000) < created_ms {
+            return None;
+        }
+        let id = id.trim();
+        (is_session_id(id) && !claimed.iter().any(|claimed| claimed == id)).then(|| id.to_owned())
+    })
+}
+
+/// 跑一条内置的智能体命令，返回它的 stdout（用已授权的 shell，不需要 fs.read）。
+/// `{root}` `{slug}` `{bare}` `{sid}` 会被替换。
+fn run_agent_command(template: &str, root: &str, sid: &str) -> Option<String> {
+    let command = template
+        .replace("{root}", root)
+        .replace("{slug}", &slugify(root))
+        .replace("{bare}", slugify(root).trim_start_matches('-'))
+        .replace("{sid}", &shell_quote(sid));
+    run_shell(&command)
+}
+
+/// 用已授权的 shell 跑一条命令，返回 stdout。
+fn run_shell(command: &str) -> Option<String> {
+    let command = command.trim();
+    if command.is_empty() {
+        return None;
+    }
+    for shell in shells() {
+        match host::run_process(shell, &["-c".to_owned(), command.to_owned()], None) {
+            Ok(output) => return Some(output.stdout),
+            // 这个 shell 没授权，换下一个。
+            Err(Error::Denied(_)) => continue,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// 一次 shell 调用读完这一批会话各自的标题：`sid<TAB>title`。
+fn read_titles(template: &str, root: &str, sids: &[String]) -> Vec<(String, String)> {
+    if sids.is_empty() {
+        return Vec::new();
+    }
+    // 模板里的 {sid} 换成当前循环变量 "$s"，再把每个 sid 的输出前缀上它自己。
+    let inner = template
+        .replace("{root}", root)
+        .replace("{slug}", &slugify(root))
+        .replace("{bare}", slugify(root).trim_start_matches('-'))
+        .replace("{sid}", "\"$s\"");
+    let list = sids
+        .iter()
+        .map(|sid| shell_quote(sid))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let command = format!(
+        "for s in {list}; do o=$({inner}); [ -n \"$o\" ] && printf '%s\\t%s\\n' \"$s\" \"$o\"; done"
+    );
+    let Some(output) = run_shell(&command) else {
+        return Vec::new();
+    };
+    output
+        .lines()
+        .filter_map(|line| {
+            let (sid, title) = line.split_once('\t')?;
+            Some((sid.trim().to_owned(), title.trim().to_owned()))
+        })
+        .collect()
+}
+
+/// 终端里执行 /rename 之后，把智能体记下的标题同步到会话上。
+fn sync_titles(ctx: &Invocation) -> bool {
+    let Some(root) = project_root(ctx) else {
+        return false;
+    };
+    let mut sessions = load_sessions(ctx);
+    let mut changed = false;
+
+    // 先把还没绑定会话 id 的运行中会话绑到它自己的 id 上（挑一个还没被占用的）。
+    let mut claimed: Vec<String> = sessions
+        .iter()
+        .map(|s| s.sid.clone())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for session in sessions.iter_mut() {
+        if !session.running || !session.sid.is_empty() {
+            continue;
+        }
+        let Some(profile) = profile_for(&session.command) else {
+            continue;
+        };
+        if let Some(sid) = resolve_sid(profile.id_command, &root, &claimed, session.created_ms) {
+            claimed.push(sid.clone());
+            session.sid = sid;
+            changed = true;
+        }
+    }
+
+    // 只读每个会话自己的标题文件；同一批会话合并成一次 shell 调用，轮询可以快一些。
+    let mut groups: Vec<(&'static str, Vec<String>)> = Vec::new();
+    for session in sessions.iter() {
+        if !session.running || session.sid.is_empty() {
+            continue;
+        }
+        let Some(profile) = profile_for(&session.command) else {
+            continue;
+        };
+        let Some(command) = profile.title_command else {
+            continue;
+        };
+        match groups.iter_mut().find(|(template, _)| *template == command) {
+            Some((_, sids)) => sids.push(session.sid.clone()),
+            None => groups.push((command, vec![session.sid.clone()])),
+        }
+    }
+    let mut titles: Vec<(String, String)> = Vec::new();
+    for (command, sids) in &groups {
+        titles.extend(read_titles(command, &root, sids));
+    }
+    for session in sessions.iter_mut() {
+        if !session.running || session.sid.is_empty() {
+            continue;
+        }
+        let Some((_, text)) = titles.iter().find(|(sid, _)| *sid == session.sid) else {
+            continue;
+        };
+        let Some(title) = clean_title(text) else {
+            continue;
+        };
+        if title != session.title {
+            session.title = title;
+            let tab_title = session_tab_title(session);
+            let _ = host::update_web_tab(
+                WEB_TAB_ID,
+                &session.key,
+                &WebTabPatch {
+                    title: Some(tab_title),
+                    ..Default::default()
+                },
+            );
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = save_sessions(ctx, &sessions);
+    }
+    changed
+}
+
+/// 配置图标必须是插件包内的相对 SVG 路径。
+fn is_svg_icon_path(path: &str) -> bool {
+    let path = path.trim();
+    !path.is_empty()
+        && path.len() <= 256
+        && path.ends_with(".svg")
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.contains(':')
+        && !path.chars().any(char::is_control)
+        && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// 会话标题：去掉控制字符、限长 40 个字。
+fn clean_title(text: &str) -> Option<String> {
+    let cleaned: String = text
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(40)
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn is_session_id(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 128
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// 智能体用它给项目目录起的名字：把路径分隔符换成 `-`（claude 的 `~/.claude/projects` 就是这么存的）。
+fn slugify(root: &str) -> String {
+    root.trim_end_matches(['/', '\\'])
+        .chars()
+        .map(|c| {
+            if c == '/' || c == '\\' || c == ':' {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn new_id() -> String {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{:x}{:03x}", now_ms(), n % 4096)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+register_plugin!(AgentPanel, views);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn args_split_like_a_shell() {
+        assert_eq!(parse_args(""), Vec::<String>::new());
+        assert_eq!(parse_args("  --flag   "), vec!["--flag"]);
+        assert_eq!(
+            parse_args("--dangerously-skip-permissions --model opus"),
+            vec!["--dangerously-skip-permissions", "--model", "opus"]
+        );
+        assert_eq!(
+            parse_args("--title 'hello world'"),
+            vec!["--title", "hello world"]
+        );
+        assert_eq!(
+            parse_args("--title \"a \\\"b\\\"\""),
+            vec!["--title", "a \"b\""]
+        );
+        assert_eq!(parse_args("--path a\\ b"), vec!["--path", "a b"]);
+        assert_eq!(parse_args("''"), vec![""]);
+    }
+
+    #[test]
+    fn command_lines_are_quoted_for_the_shell() {
+        assert_eq!(
+            command_line("claude", &["--model".into(), "opus".into()]),
+            "claude --model opus"
+        );
+        assert_eq!(
+            command_line("npx", &["@anthropic-ai/claude-code".into()]),
+            "npx @anthropic-ai/claude-code"
+        );
+        assert_eq!(
+            command_line("claude", &["--prompt".into(), "hi there".into()]),
+            "claude --prompt 'hi there'"
+        );
+        assert_eq!(
+            command_line("claude", &["it's".into()]),
+            "claude 'it'\\''s'"
+        );
+    }
+
+    #[test]
+    fn buckets_differ_per_project() {
+        assert_ne!(bucket_key(Some("/a/b")), bucket_key(Some("/a/c")));
+        assert_eq!(bucket_key(Some("/a/b")), bucket_key(Some("/a/b")));
+        assert_eq!(bucket_key(None), "sessions:no-project");
+    }
+
+    #[test]
+    fn project_names_come_from_the_last_segment() {
+        assert_eq!(project_name("/Users/me/code/app/"), "app");
+        assert_eq!(project_name("C:\\work\\app"), "app");
+        assert_eq!(project_name("/"), "");
+    }
+
+    #[test]
+    fn script_json_cannot_break_out_of_the_script() {
+        assert_eq!(
+            script_json(r#"{"a":"</script>"}"#),
+            r#"{"a":"\u003c/script\u003e"}"#
+        );
+        assert_eq!(script_json("a&b"), "a\\u0026b");
+    }
+
+    #[test]
+    fn ids_are_unique_within_a_millisecond() {
+        assert_ne!(new_id(), new_id());
+    }
+
+    #[test]
+    fn resume_templates_fill_in_the_session_id() {
+        let sid = "c68879ad-ab3f-426c-9a30-66692681e1e3";
+        assert_eq!(
+            with_id("--resume {id}", sid),
+            vec!["--resume".to_string(), sid.to_string()]
+        );
+        assert_eq!(
+            with_id("--dangerously-skip-permissions --resume {id}", sid),
+            vec![
+                "--dangerously-skip-permissions".to_string(),
+                "--resume".to_string(),
+                sid.to_string()
+            ]
+        );
+        assert_eq!(
+            with_id("--session-id={id}", "abc"),
+            vec!["--session-id=abc".to_string()]
+        );
+        assert_eq!(with_id("", "abc"), Vec::<String>::new());
+        // 没有 id 时只留参数本身，交给 CLI 自己弹选择器。
+        assert_eq!(with_id("--resume {id}", ""), vec!["--resume".to_string()]);
+    }
+
+    #[test]
+    fn project_paths_become_agent_storage_slugs() {
+        assert_eq!(
+            slugify("/Users/chenzhiwei/work/gitcode/openidea-plugin"),
+            "-Users-chenzhiwei-work-gitcode-openidea-plugin"
+        );
+        assert_eq!(slugify("/a/b/"), "-a-b");
+        assert_eq!(slugify("C:\\work\\app"), "C--work-app");
+    }
+
+    #[test]
+    fn agents_are_recognized_by_their_command() {
+        let claude = profile_for("claude").expect("claude");
+        assert_eq!(claude.resume_args, "--resume {id}");
+        assert!(claude.id_command.contains("~/.claude/projects/{slug}"));
+        // 绝对路径、大小写、Windows 后缀都能认出来。
+        assert!(profile_for("/Users/me/.nvm/bin/claude").is_some());
+        assert!(profile_for("Claude").is_some());
+        assert!(profile_for("claude.cmd").is_some());
+        assert_eq!(profile_for("codebuddy").unwrap().resume_args, "-r {id}");
+        assert!(
+            profile_for("codex")
+                .unwrap()
+                .id_command
+                .contains("~/.codex/sessions")
+        );
+        assert_eq!(profile_for("mcode").unwrap().resume_args, "--session {id}");
+        assert!(profile_for("my-own-agent").is_none());
+    }
+
+    #[test]
+    fn session_ids_pick_the_newest_unclaimed_one() {
+        // 行格式：<修改时间秒> <会话 id>，最新在前。
+        let out = "2000 id-new\n1500 id-mid\n1000 id-old\n";
+        let created = 1_400_000; // 只接受修改时间 >= 1400 秒的文件
+        assert_eq!(
+            pick_unclaimed(out, &[], created),
+            Some("id-new".to_string())
+        );
+        assert_eq!(
+            pick_unclaimed(out, &["id-new".to_string()], created),
+            Some("id-mid".to_string())
+        );
+        // 全部被占用，或剩下的都比会话创建时间早（旧会话文件）→ 不绑定。
+        assert_eq!(
+            pick_unclaimed(out, &["id-new".to_string(), "id-mid".to_string()], created),
+            None
+        );
+        assert_eq!(
+            pick_unclaimed(out, &[], 1_600_000),
+            Some("id-new".to_string())
+        );
+        // 非法行、空行被跳过。
+        assert_eq!(
+            pick_unclaimed(
+                "  \nnot-a-line\n1999 not an id\n2001 id-ok \n",
+                &[],
+                created
+            ),
+            Some("id-ok".to_string())
+        );
+    }
+
+    #[test]
+    fn svg_icon_paths_must_be_relative_package_assets() {
+        assert!(is_svg_icon_path("icons/claude.svg"));
+        assert!(is_svg_icon_path("web/icons/codex.svg"));
+        assert!(!is_svg_icon_path("../claude.svg"));
+        assert!(!is_svg_icon_path("/tmp/claude.svg"));
+        assert!(!is_svg_icon_path("https://example.com/claude.svg"));
+        assert!(!is_svg_icon_path("icons/claude.png"));
+    }
+
+    #[test]
+    fn titles_are_cleaned_before_saving() {
+        assert_eq!(clean_title("  登录重构 "), Some("登录重构".to_string()));
+        assert_eq!(clean_title("a\u{7}b\nc"), Some("abc".to_string()));
+        assert_eq!(clean_title("   "), None);
+        assert_eq!(clean_title(&"x".repeat(60)).unwrap().chars().count(), 40);
+    }
+
+    #[test]
+    fn short_ids_differ_for_sessions_created_close_together() {
+        // 同一天连续创建的两条会话，时间戳前缀相同。
+        let a = short_id("1a27758b9fb000");
+        let b = short_id("1a277593a5d000");
+        assert_eq!(a.len(), 4);
+        assert_ne!(a, b);
+        // 稳定：同一个 id 永远同一个短号。
+        assert_eq!(a, short_id("1a27758b9fb000"));
+    }
+
+    #[test]
+    fn session_ids_are_validated() {
+        assert!(is_session_id("c68879ad-ab3f-426c-9a30-66692681e1e3"));
+        assert!(is_session_id("abc_123"));
+        assert!(!is_session_id(""));
+        assert!(!is_session_id("has space"));
+        assert!(!is_session_id("has/slash"));
+    }
+}
+
+/// 端到端的宿主交互：用 SDK 的模拟宿主跑真实的命令、终端与会话状态。
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+    use openidea_plugin::mock::MockHost;
+    use openidea_plugin::views::Views;
+
+    const CLAUDE_AGENT: &str = r#"[{"id":"a1","name":"Claude Code","command":"claude","args":"--dangerously-skip-permissions",\"icon\":\"icons/claude.svg\"}]"#;
+
+    fn config(mock: &MockHost) {
+        host::storage::set(AGENTS_KEY, CLAUDE_AGENT).unwrap();
+        mock.answer_next_prompt(Some(&["a1"]));
+    }
+
+    fn stored_sessions(mock: &MockHost) -> Vec<Session> {
+        let raw = mock
+            .storage()
+            .get(&bucket_key(Some("/project")))
+            .cloned()
+            .unwrap_or_default();
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    fn tab_event(kind: &str, data: Value) -> Event {
+        Event::Other {
+            kind: kind.to_owned(),
+            data: data.to_string(),
+        }
+    }
+
+    #[test]
+    fn the_plus_button_opens_one主体_web_tab_per_session() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        config(&mock);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel.run_command("new", &ctx, None).unwrap();
+        let sessions = stored_sessions(&mock);
+        assert_eq!(sessions.len(), 1);
+        assert!(sessions[0].running);
+        assert_eq!(sessions[0].icon, "icons/claude.svg");
+        let tabs = mock.web_tabs();
+        assert_eq!(tabs.len(), 1);
+        let tab = tabs
+            .get(&(WEB_TAB_ID.to_owned(), sessions[0].key.clone()))
+            .unwrap();
+        let params: TerminalTabParams =
+            serde_json::from_str(tab.params.as_deref().unwrap()).unwrap();
+        assert_eq!(params.program, "claude");
+        assert_eq!(params.args, vec!["--dangerously-skip-permissions"]);
+        assert_eq!(tab.title, "新会话");
+        assert_eq!(tab.icon.as_deref(), Some("icons/claude.svg"));
+        assert!(tab.focus);
+        assert_eq!(tab.placement, TabPlacement::Active);
+    }
+
+    #[test]
+    fn activating_a_running_session_reuses_the_same_tab_and_key() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        config(&mock);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel.run_command("new", &ctx, None).unwrap();
+        let session = stored_sessions(&mock)[0].clone();
+        panel
+            .handle(VIEW, ViewEvent::Message(activate(&session.id)), &ctx)
+            .unwrap();
+        assert_eq!(stored_sessions(&mock).len(), 1);
+        assert_eq!(mock.web_tabs().len(), 1);
+    }
+
+    #[test]
+    fn multiple_sessions_have_isolated_web_tabs() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        config(&mock);
+        mock.answer_next_prompt(Some(&["a1"]));
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel.run_command("new", &ctx, None).unwrap();
+        panel.run_command("new", &ctx, None).unwrap();
+        let sessions = stored_sessions(&mock);
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(mock.web_tabs().len(), 2);
+        assert_ne!(sessions[0].key, sessions[1].key);
+    }
+
+    #[test]
+    fn closing_one_session_closes_its_tab_immediately_without_a_timer() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        config(&mock);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel.run_command("new", &ctx, None).unwrap();
+        let session = stored_sessions(&mock)[0].clone();
+        mock.answer_next_prompt(Some(&["ok"]));
+        panel
+            .handle(VIEW, ViewEvent::Message(remove_json(&session.id)), &ctx)
+            .unwrap();
+        assert!(stored_sessions(&mock).is_empty());
+        assert!(
+            mock.closed_web_tabs()
+                .contains(&(WEB_TAB_ID.to_owned(), session.key))
+        );
+        assert!(mock.timers().keys().all(|id| id == WATCH_TIMER));
+    }
+
+    #[test]
+    fn batch_close_closes_all_tabs_without_waiting_for_the_previous_one() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        config(&mock);
+        mock.answer_next_prompt(Some(&["a1"]));
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel.run_command("new", &ctx, None).unwrap();
+        panel.run_command("new", &ctx, None).unwrap();
+        let sessions = stored_sessions(&mock);
+        mock.answer_next_prompt(Some(&["ok"]));
+        panel.handle(VIEW, ViewEvent::Message(json!({
+            "op": "removeMany", "ids": sessions.iter().map(|s| s.id.clone()).collect::<Vec<_>>()
+        }).to_string()), &ctx).unwrap();
+        assert!(stored_sessions(&mock).is_empty());
+        assert_eq!(mock.closed_web_tabs().len(), 2);
+        assert!(mock.timers().keys().all(|id| id == WATCH_TIMER));
+    }
+
+    #[test]
+    fn closing_a_tab_marks_only_that_session_stopped() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        config(&mock);
+        mock.answer_next_prompt(Some(&["a1"]));
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel.run_command("new", &ctx, None).unwrap();
+        panel.run_command("new", &ctx, None).unwrap();
+        let sessions = stored_sessions(&mock);
+        panel.handle_events(
+            &[tab_event("tab-closed", json!({ "key": sessions[0].key }))],
+            &ctx,
+        );
+        let after = stored_sessions(&mock);
+        assert!(
+            !after
+                .iter()
+                .find(|s| s.id == sessions[0].id)
+                .unwrap()
+                .running
+        );
+        assert!(
+            after
+                .iter()
+                .find(|s| s.id == sessions[1].id)
+                .unwrap()
+                .running
+        );
+    }
+
+    #[test]
+    fn a_web_tab_exit_message_marks_the_session_stopped() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        config(&mock);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel.run_command("new", &ctx, None).unwrap();
+        let session = stored_sessions(&mock)[0].clone();
+        panel.handle_events(&[tab_event("tab-message", json!({
+            "key": session.key, "text": json!({ "op": "session-exit", "exitCode": 0 }).to_string()
+        }))], &ctx);
+        assert!(!stored_sessions(&mock)[0].running);
+    }
+
+    #[test]
+    fn renaming_a_running_session_posts_input_to_its_tab() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        config(&mock);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel.run_command("new", &ctx, None).unwrap();
+        let session = stored_sessions(&mock)[0].clone();
+        panel
+            .handle(
+                VIEW,
+                ViewEvent::Message(
+                    json!({
+                        "op": "rename", "id": session.id, "title": "登录重构"
+                    })
+                    .to_string(),
+                ),
+                &ctx,
+            )
+            .unwrap();
+        assert!(mock.tab_messages().iter().any(|(tab, key, text)| {
+            tab == WEB_TAB_ID && key == &session.key && text.contains("/rename 登录重构")
+        }));
+        assert_eq!(
+            mock.web_tabs()
+                .get(&(WEB_TAB_ID.to_owned(), session.key))
+                .unwrap()
+                .title,
+            "登录重构"
+        );
+    }
+
+    #[test]
+    fn the_web_tab_params_can_start_without_process_grants() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        config(&mock);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel.run_command("new", &ctx, None).unwrap();
+        assert_eq!(mock.web_tabs().len(), 1);
+        assert!(stored_sessions(&mock)[0].running);
+    }
+
+    #[test]
+    fn the_dialog_saves_agents_and_reports_errors() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel
+            .handle(
+                DIALOG,
+                ViewEvent::Message(
+                    json!({ "op": "save", "agents": [
+                        { "id": "", "name": " Codex ", "command": "codex", "args": "--model gpt-5", "icon": "icons/codex.svg" }
+                    ]})
+                    .to_string(),
+                ),
+                &ctx,
+            )
+            .unwrap();
+        let saved: Vec<Agent> = serde_json::from_str(&mock.storage()[AGENTS_KEY]).unwrap();
+        assert_eq!(saved[0].name, "Codex");
+        assert_eq!(saved[0].icon, "icons/codex.svg");
+        assert!(mock.refreshed_views().contains(&VIEW.to_owned()));
+    }
+
+    fn activate(id: &str) -> String {
+        json!({ "op": "activate", "id": id }).to_string()
+    }
+    fn remove_json(id: &str) -> String {
+        json!({ "op": "remove", "id": id }).to_string()
+    }
+}

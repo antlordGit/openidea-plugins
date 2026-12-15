@@ -1,0 +1,33 @@
+{
+  "properties": {
+    "baseUrl": {
+      "type": "string",
+      "title": "Base URL",
+      "description": "OpenAI 兼容接口地址，例如 https://api.openai.com/v1，或本机网关 http://127.0.0.1:3425/v1；填到 /chat/completions 也可以。",
+      "default": "https://api.openai.com/v1"
+    },
+    "apiKey": {
+      "type": "string",
+      "title": "大模型 API Key",
+      "description": "明文保存并用于请求模型接口；请填写 token，不需要手动添加 Bearer 前缀。",
+      "default": ""
+    },
+    "model": {
+      "type": "string",
+      "title": "模型名称",
+      "default": "gpt-4o-mini"
+    },
+    "systemPrompt": {
+      "type": "string",
+      "title": "系统提示词",
+      "multiline": true,
+      "default": "你是资深软件工程师。请根据提供的 Git diff 用简体中文生成准确、简洁的业务提交信息，说明改动目的和主要内容。使用 Conventional Commits 格式，仅输出提交信息，不要 Markdown 代码围栏，不要编造未出现的功能。"
+    },
+    "temperature": {
+      "type": "number",
+      "title": "温度",
+      "description": "范围 0 到 2；请以模型服务支持的范围为准。",
+      "default": 0.3
+    }
+  }
+}

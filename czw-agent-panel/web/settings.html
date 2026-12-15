@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>配置智能体</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex; flex-direction: column;
+    font-family: var(--openidea-font-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
+    font-size: 13px; line-height: 1.45;
+    color: var(--openidea-fg, #cdd3dd);
+    background: var(--openidea-bg, #1e1f22);
+  }
+  .agents { flex: 1 1 auto; overflow-y: auto; padding: 12px 16px 10px; }
+  .card {
+    position: relative;
+    margin-bottom: 8px; padding: 10px 32px 8px 12px;
+    background: var(--openidea-bg-elevated, rgba(255, 255, 255, 0.03));
+    border: 1px solid var(--openidea-border, rgba(255, 255, 255, 0.1));
+    border-radius: 8px;
+  }
+  .card.invalid { border-color: var(--openidea-danger, #f85149); }
+  .row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .row:last-child { margin-bottom: 0; }
+  label { flex: 0 0 76px; font-size: 12px; color: var(--openidea-fg-muted, #8b93a1); text-align: right; }
+  input {
+    flex: 1 1 auto; min-width: 0; height: var(--openidea-h-field, 26px); padding: 0 8px; font: inherit;
+    color: inherit;
+    background: var(--openidea-bg-input, rgba(255, 255, 255, 0.05));
+    border: 1px solid var(--openidea-border, rgba(255, 255, 255, 0.13));
+    border-radius: var(--openidea-radius-control, 6px); outline: none;
+  }
+  input:focus { border-color: var(--openidea-focus-ring, var(--openidea-accent, #4c8dff)); }
+  input.mono { font-family: var(--openidea-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); }
+  .card .drop {
+    position: absolute; right: 8px; top: 6px;
+    width: 20px; height: 20px; padding: 0; line-height: 18px; font-size: 14px;
+    border: 0; border-radius: 4px; cursor: pointer;
+    color: var(--openidea-fg-faint, #7a8290); background: transparent;
+  }
+  .card .drop:hover { color: var(--openidea-danger, #f85149); background: var(--openidea-bg-hover, rgba(255, 255, 255, 0.08)); }
+  .card .example { margin: 6px 0 0 74px; font-size: 11px; line-height: 1.5; color: var(--openidea-fg-faint, #7a8290); word-break: break-all; }
+
+  .nothing { padding: 28px 8px; text-align: center; color: var(--openidea-fg-muted, #8b93a1); font-size: 12px; }
+
+  footer {
+    flex: 0 0 auto; display: flex; align-items: center; justify-content: flex-end; gap: 10px;
+    padding: 6px 16px 0;
+  }
+  .status { flex: 1 1 auto; font-size: 12px; color: var(--openidea-fg-muted, #8b93a1); }
+  .status.error { color: var(--openidea-danger, #f85149); }
+  .status.ok { color: var(--openidea-success, #3fb950); }
+  button.action {
+    height: var(--openidea-h-button, 28px); padding: 0 14px; font: inherit; cursor: pointer;
+    color: var(--openidea-fg, #cdd3dd);
+    background: var(--openidea-bg-button, rgba(255, 255, 255, 0.06));
+    border: 1px solid var(--openidea-border-button, rgba(255, 255, 255, 0.16));
+    border-radius: var(--openidea-radius-control, 6px);
+  }
+  button.action:hover { background: var(--openidea-bg-hover, rgba(255, 255, 255, 0.1)); }
+  button.action.primary {
+    color: var(--openidea-fg-button-primary, #fff);
+    background: var(--openidea-bg-button-primary, var(--openidea-accent, #4c8dff));
+    border-color: transparent;
+  }
+  button.action.primary:hover { background: var(--openidea-bg-button-primary-hover, var(--openidea-accent, #4c8dff)); }
+
+  .agents::-webkit-scrollbar { width: 10px; }
+  .agents::-webkit-scrollbar-thumb { background: var(--openidea-border, rgba(255, 255, 255, 0.14)); border-radius: 5px; }
+</style>
+</head>
+<body>
+<div class="agents" id="agents"></div>
+
+<footer>
+  <span class="status" id="status"></span>
+  <button class="action primary" id="save">保存</button>
+  <button class="action" id="add">＋ 添加智能体</button>
+</footer>
+
+<script>
+(function () {
+  var HOST = window.openidea || {};
+  // 插件内置支持的智能体：重启已停止的会话时自动带上恢复参数。
+  var KNOWN = {
+    claude: '--resume <会话 id>',
+    'claude-code': '--resume <会话 id>',
+    codebuddy: '-r <会话 id>',
+    'codebuddy-code': '-r <会话 id>',
+    codex: 'resume <会话 id>',
+    mcode: '--session <会话 id>'
+  };
+
+  var agents = [];
+  var loaded = false;
+
+  var listEl = document.getElementById('agents');
+  var statusEl = document.getElementById('status');
+
+  function post(message) {
+    try {
+      if (typeof HOST.postMessage === 'function') HOST.postMessage(JSON.stringify(message));
+    } catch (error) { /* the dialog is gone */ }
+  }
+
+  function setStatus(text, tone) {
+    statusEl.textContent = text || '';
+    statusEl.className = 'status' + (tone ? ' ' + tone : '');
+  }
+
+  function element(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+  }
+
+  function field(labelText, value, placeholder, mono) {
+    var row = element('div', 'row');
+    row.appendChild(element('label', '', labelText));
+    var input = element('input');
+    input.value = value || '';
+    input.placeholder = placeholder || '';
+    input.spellcheck = false;
+    input.autocomplete = 'off';
+    if (mono) input.className = 'mono';
+    row.appendChild(input);
+    return { row: row, input: input };
+  }
+
+  function card(agent, index) {
+    var node = element('div', 'card');
+
+    var name = field('名称', agent.name, '例如 Claude Code');
+    var command = field('命令', agent.command, '例如 claude、codex、npx', true);
+    var args = field('参数', agent.args, '例如 --dangerously-skip-permissions', true);
+    var icon = field('图标（SVG）', agent.icon, '例如 icons/claude.svg', true);
+
+    var remove = element('button', 'drop', '×');
+    remove.title = '删除这个智能体';
+    remove.addEventListener('click', function () {
+      agents.splice(index, 1);
+      render();
+    });
+
+    node.appendChild(remove);
+    node.appendChild(name.row);
+    node.appendChild(command.row);
+    node.appendChild(args.row);
+    node.appendChild(icon.row);
+
+    var example = element('div', 'example');
+    node.appendChild(example);
+
+    function sync() {
+      agents[index] = {
+        id: agent.id || '',
+        name: name.input.value,
+        command: command.input.value,
+        args: args.input.value,
+        icon: icon.input.value
+      };
+      var cmd = (command.input.value || '').trim();
+      var extra = (args.input.value || '').trim();
+      if (cmd) {
+        var known = KNOWN[cmd.split(/[\/\\]/).pop().toLowerCase().replace(/\.(exe|cmd)$/, '')];
+        var resume = known ? '　停止后可恢复：' + [cmd, known].filter(Boolean).join(' ') : '';
+        example.textContent = '启动：' + [cmd, extra].filter(Boolean).join(' ') + resume;
+      } else {
+        example.textContent = '';
+      }
+      node.className = 'card';
+    }
+
+    [name.input, command.input, args.input, icon.input].forEach(function (input) {
+      input.addEventListener('input', function () {
+        sync();
+        setStatus('', '');
+      });
+    });
+    sync();
+    return node;
+  }
+
+  function render() {
+    listEl.textContent = '';
+    if (!agents.length) {
+      listEl.appendChild(element('div', 'nothing', loaded
+        ? '还没有配置智能体，点下面的「添加智能体」。'
+        : '正在读取配置…'));
+      return;
+    }
+    agents.forEach(function (agent, index) {
+      listEl.appendChild(card(agent, index));
+    });
+  }
+
+  function collect() {
+    var invalid = false;
+    var cards = listEl.querySelectorAll('.card');
+    Array.prototype.forEach.call(cards, function (node, index) {
+      var inputs = node.querySelectorAll('input');
+      var name = (inputs[0].value || '').trim();
+      var command = (inputs[1].value || '').trim();
+      if (!name && !command) return;
+      if (!name || !command) {
+        node.className = 'card invalid';
+        invalid = true;
+      }
+    });
+    if (invalid) {
+      setStatus('名称和命令都要填，空的卡片可以删掉。', 'error');
+      return null;
+    }
+    return agents;
+  }
+
+  document.getElementById('save').addEventListener('click', function () {
+    var list = collect();
+    if (!list) return;
+    post({ op: 'save', agents: list });
+    setStatus('正在保存…', '');
+  });
+
+  document.getElementById('add').addEventListener('click', function () {
+    agents.push({ id: '', name: '', command: '', args: '', icon: '' });
+    render();
+    setStatus('填好名称、命令和 SVG 图标路径后保存。', '');
+    var cards = listEl.querySelectorAll('.card');
+    var last = cards[cards.length - 1];
+    var first = last && last.querySelector('input');
+    if (first) first.focus();
+  });
+
+  if (typeof HOST.onMessage === 'function') {
+    HOST.onMessage(function (text) {
+      var message;
+      try { message = JSON.parse(text); } catch (error) { return; }
+      if (!message) return;
+      if (message.op === 'state') {
+        loaded = true;
+        agents = Array.isArray(message.agents) ? message.agents.map(function (agent) {
+          return {
+            id: agent.id || '',
+            name: agent.name || '',
+            command: agent.command || '',
+            args: agent.args || '',
+            icon: agent.icon || ''
+          };
+        }) : [];
+        render();
+        if (message.status) setStatus(message.status, 'ok');
+        else if (!message.status) setStatus('', '');
+      } else if (message.op === 'error') {
+        setStatus(message.message || '保存失败。', 'error');
+      }
+    });
+  }
+
+  render();
+  post({ op: 'load' });
+})();
+</script>
+</body>
+</html>

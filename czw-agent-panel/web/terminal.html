@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>智能体终端</title>
+<link rel="stylesheet" href="./xterm.css">
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+  body { color: var(--openidea-fg, #d7dae0); background: var(--openidea-bg, #1e1e1e); font-family: var(--openidea-font-ui, sans-serif); }
+  .terminal-page { display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0; }
+  .toolbar { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 10px; color: var(--openidea-fg-muted, #9da3ad); border-bottom: 1px solid var(--openidea-border, rgba(255,255,255,.1)); font-size: 12px; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--openidea-success, #42c776); }
+  .dot.error { background: var(--openidea-danger, #ef6262); }
+  .status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #terminal { flex: 1 1 auto; min-height: 0; padding: 8px 10px; }
+  .xterm { height: 100%; }
+  .xterm-viewport { overflow-y: auto !important; }
+</style>
+</head>
+<body>
+<div class="terminal-page">
+  <div class="toolbar"><span id="dot" class="dot"></span><span id="status" class="status">正在启动终端…</span></div>
+  <div id="terminal"></div>
+</div>
+<script src="./xterm.js"></script>
+<script src="./addon-fit.js"></script>
+<script>
+(() => {
+  const state = { params: null, terminal: null, fit: null, sid: "main", shellIndex: -1, fallback: false, ended: false };
+  const statusEl = document.getElementById("status");
+  const dotEl = document.getElementById("dot");
+  const setStatus = (text, error = false) => { statusEl.textContent = text; dotEl.classList.toggle("error", error); };
+  const post = (message) => window.openidea.postMessage(JSON.stringify(message));
+  const dimensions = () => {
+    state.fit && state.fit.fit();
+    const cols = Math.max(2, Math.min(500, state.terminal.cols || 100));
+    const rows = Math.max(1, Math.min(500, state.terminal.rows || 28));
+    return { cols, rows };
+  };
+  const spawn = (program, args, sid) => {
+    state.sid = sid;
+    const { cols, rows } = dimensions();
+    post({ op: "pty-spawn", sessionId: sid, program, args, env: {}, cols, rows });
+  };
+  const shellQuote = (token) => {
+    if (token && /^[A-Za-z0-9_./:=@+%,-]+$/.test(token)) return token;
+    return "'" + String(token).replaceAll("'", "'\''") + "'";
+  };
+  const commandLine = (program, args) => [program, ...args].map(shellQuote).join(" ");
+  const startShellFallback = () => {
+    if (state.fallback || !state.params || !Array.isArray(state.params.shells)) return false;
+    state.fallback = true;
+    state.shellIndex = 0;
+    const shell = state.params.shells[state.shellIndex];
+    if (!shell) return false;
+    setStatus("通过 shell 启动智能体…");
+    spawn(shell, [], "shell");
+    post({ op: "pty-input", sessionId: "shell", data: commandLine(state.params.program, state.params.args || []) + "\r" });
+    return true;
+  };
+  const finish = (code) => {
+    if (state.ended) return;
+    state.ended = true;
+    setStatus(code == null ? "终端已退出" : "终端已退出（" + code + "）", false);
+    post({ op: "session-exit", exitCode: code });
+  };
+  const stopForPageClose = () => {
+    if (state.ended) return;
+    state.ended = true;
+    setStatus("终端已停止", false);
+    // 页面关闭时宿主未必还有机会回传 pty-exit，先显式同步会话状态，再销毁 PTY。
+    post({ op: "session-exit", exitCode: null });
+    post({ op: "pty-kill", sessionId: state.sid });
+  };
+  const handleHostMessage = (raw) => {
+    let message;
+    try { message = JSON.parse(raw); } catch (_) { return; }
+    if (message && message.op === "input" && typeof message.data === "string" && !state.ended) {
+      post({ op: "pty-input", sessionId: state.sid, data: message.data });
+      return;
+    }
+    if (!message || typeof message.op !== "string") return;
+    if (message.op === "pty-data" && message.sessionId === state.sid) {
+      state.terminal.write(message.data || "");
+      if (Number.isSafeInteger(message.sequence)) post({ op: "pty-ack", sessionId: state.sid, sequence: message.sequence });
+    } else if (message.op === "pty-exit" && message.sessionId === state.sid) {
+      finish(message.exitCode);
+    } else if (message.op === "pty-error" && message.sessionId === state.sid) {
+      const error = String(message.error || "PTY 启动失败");
+      if (state.sid === "main" && startShellFallback()) return;
+      if (state.sid === "shell" && state.params && Array.isArray(state.params.shells)) {
+        state.shellIndex += 1;
+        const shell = state.params.shells[state.shellIndex];
+        if (shell) {
+          setStatus("尝试 shell " + shell + "…");
+          spawn(shell, [], "shell");
+          post({ op: "pty-input", sessionId: "shell", data: commandLine(state.params.program, state.params.args || []) + "\r" });
+          return;
+        }
+      }
+      setStatus(error, true);
+      state.terminal.writeln("\r\n[智能体终端错误] " + error);
+      finish(null);
+    }
+  };
+  const fitAndResize = () => {
+    if (!state.terminal || state.ended) return;
+    state.fit.fit();
+    const { cols, rows } = dimensions();
+    post({ op: "pty-resize", sessionId: state.sid, cols, rows });
+  };
+  window.openidea.onMessage(handleHostMessage);
+  window.addEventListener("resize", fitAndResize);
+  window.addEventListener("pagehide", stopForPageClose);
+
+  const boot = async () => {
+    state.terminal = new Terminal({
+      cursorBlink: true,
+      convertEol: false,
+      allowProposedApi: false,
+      scrollback: 5000,
+      fontSize: 13,
+      fontFamily: "var(--openidea-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)",
+      theme: { background: "#00000000", foreground: "var(--openidea-fg, #d7dae0)" },
+    });
+    state.fit = new FitAddon.FitAddon();
+    state.terminal.loadAddon(state.fit);
+    state.terminal.open(document.getElementById("terminal"));
+    state.fit.fit();
+    state.terminal.onData((data) => { if (!state.ended) post({ op: "pty-input", sessionId: state.sid, data }); });
+    const tab = await window.openidea.tab.get();
+    state.params = JSON.parse(tab && tab.params ? tab.params : "{}");
+    document.title = tab && tab.title ? tab.title : (state.params.title || "智能体终端");
+    if (!state.params.program) { setStatus("缺少启动命令", true); return; }
+    setStatus("正在启动 " + state.params.program + "…");
+    spawn(state.params.program, Array.isArray(state.params.args) ? state.params.args : [], "main");
+  };
+  boot().catch((error) => { setStatus(String(error), true); });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,87 @@
+id = "antlord.agent-panel"
+name = "智能体会话"
+version = "0.1.0"
+description = "侧边栏智能体会话：为 Claude Code 等 CLI 智能体配置名称、命令和参数，一键打开终端启动，并按项目隔离管理会话。"
+# 插件自己的图标（设置 › 插件、市场里显示）。
+icon = "icons/agents.svg"
+authors = []
+categories = ["ai", "tools"]
+# dialogs (1.18) + host::schedule (1.21) +主体 Web Tabs/PTY (1.23).
+engines.openidea = "^1.23"
+wasm = "dist/plugin.wasm"
+activation = ["on-view:agent-sessions"]
+
+[capabilities]
+# storage: agents and sessions; project.read: project root, so sessions are kept per project.
+required = ["storage", "project.read"]
+# Web Tab 的 PTY 直接启动已获授权的智能体；未授权时 terminal.html 依次尝试这些 shell。
+optional = [
+  "process:claude",
+  "process:codex",
+  "process:codebuddy",
+  "process:gemini",
+  "process:qwen",
+  "process:opencode",
+  "process:cursor-agent",
+  "process:aider",
+  "process:copilot",
+  "process:kimi",
+  "process:goose",
+  "process:auggie",
+  "process:amp",
+  "process:droid",
+  "process:crush",
+  "process:npx",
+  "process:node",
+  "process:bun",
+  "process:uvx",
+  "process:zsh",
+  "process:bash",
+  "process:sh",
+  "process:fish",
+  "process:pwsh",
+  "process:powershell",
+]
+
+[[contributes.views]]
+id = "agent-sessions"
+title = "智能体会话"
+# 侧边栏图标用包内的 SVG（icons/agents.svg，已去掉 DTD/实体，单色 currentColor）。
+icon = "icons/agents.svg"
+location = "right"
+
+[[contributes.webTabs]]
+id = "agent-terminal"
+title = "智能体终端"
+web = "web/terminal.html"
+keepAlive = true
+restorable = false
+
+[[contributes.dialogs]]
+id = "agents-settings"
+title = "配置智能体"
+web = "web/settings.html"
+width = 760
+height = 620
+
+[[contributes.commands]]
+id = "new"
+title = "智能体会话: 新建会话"
+category = "智能体会话"
+
+[[contributes.commands]]
+id = "configure"
+title = "智能体会话: 配置智能体"
+category = "智能体会话"
+
+[[contributes.commands]]
+id = "open"
+title = "智能体会话: 打开面板"
+category = "智能体会话"
+
+# 第二个入口：状态栏上的按钮，点一下就把面板叫到前面。
+[[contributes.statusBar]]
+id = "agent-panel"
+text = "智能体"
+command = "open"
+tooltip = "打开智能体会话面板"

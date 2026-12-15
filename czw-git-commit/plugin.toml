@@ -1,0 +1,26 @@
+id = "antlord.commit"
+name = "antlord-commit"
+version = "0.1.0"
+description = "根据勾选的代码改动生成提交信息。"
+categories = ["vcs", "ai"]
+wasm = "dist/plugin.wasm"
+
+[engines]
+openidea = "^1.23"
+
+[capabilities]
+required = ["vcs.read", "vcs.write", "net:ask", "storage"]
+
+[contributes.settings]
+title = "antlord-commit"
+schema = "settings.schema.json"
+
+[[contributes.commands]]
+id = "generate"
+title = "antlord-commit: 生成提交信息"
+category = "antlord-commit"
+icon = "sparkles"
+
+[[contributes.menus]]
+menu = "commit.message"
+command = "generate"
