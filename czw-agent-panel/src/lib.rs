@@ -197,10 +197,16 @@ impl Plugin for AgentPanel {
                 let Some(text) = json_string_field(data, "text") else {
                     continue;
                 };
-                if let Ok(message) = serde_json::from_str::<Value>(&text)
-                    && message["op"].as_str() == Some("session-exit")
-                {
-                    changed |= mark_session_stopped(ctx, &key);
+                if let Ok(message) = serde_json::from_str::<Value>(&text) {
+                    match message["op"].as_str() {
+                        Some("session-exit") => changed |= mark_session_stopped(ctx, &key),
+                        Some("rename") => {
+                            if let Some(title) = message["title"].as_str() {
+                                let _ = self.rename_by_key(&key, title, ctx);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -299,13 +305,21 @@ impl Views for AgentPanel {
                     return Ok(());
                 }
                 if let Some(message) = event.tab_message() {
-                    let stopped = serde_json::from_str::<Value>(&message.text)
-                        .ok()
-                        .filter(|value| value["op"].as_str() == Some("session-exit"))
-                        .is_some_and(|_| mark_session_stopped(ctx, &message.key));
-                    if stopped {
-                        push_sessions(ctx);
-                        watch_running_sessions(ctx);
+                    if let Ok(value) = serde_json::from_str::<Value>(&message.text) {
+                        match value["op"].as_str() {
+                            Some("session-exit") => {
+                                if mark_session_stopped(ctx, &message.key) {
+                                    push_sessions(ctx);
+                                    watch_running_sessions(ctx);
+                                }
+                            }
+                            Some("rename") => {
+                                if let Some(title) = value["title"].as_str() {
+                                    self.rename_by_key(&message.key, title, ctx)?;
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 Ok(())
@@ -452,6 +466,16 @@ impl AgentPanel {
         Ok(())
     }
 
+    /// 按 Web Tab 的 key 找到会话并改名（终端页双击标题触发）。
+    fn rename_by_key(&mut self, key: &str, title: &str, ctx: &Invocation) -> Result<(), Error> {
+        let sessions = load_sessions(ctx);
+        let Some(session) = sessions.iter().find(|session| session.key == key) else {
+            return Ok(());
+        };
+        let id = session.id.clone();
+        self.rename_session(&id, title, ctx)
+    }
+
     /// 改标题：存下来，并在它正在运行的终端里执行 `/rename 新标题`，让智能体自己也改名。
     fn rename_session(&mut self, id: &str, title: &str, ctx: &Invocation) -> Result<(), Error> {
         let Some(title) = clean_title(title) else {
@@ -470,9 +494,15 @@ impl AgentPanel {
             WEB_TAB_ID,
             &sessions[index].key,
             &WebTabPatch {
-                title: Some(tab_title),
+                title: Some(tab_title.clone()),
                 ..Default::default()
             },
+        );
+        // 同步终端页顶部显示的标题。
+        let _ = host::post_tab_message(
+            WEB_TAB_ID,
+            &sessions[index].key,
+            &json!({ "op": "title", "title": tab_title }).to_string(),
         );
         save_sessions(ctx, &sessions)?;
         if sessions[index].running {
@@ -1143,9 +1173,14 @@ fn sync_titles(ctx: &Invocation) -> bool {
                 WEB_TAB_ID,
                 &session.key,
                 &WebTabPatch {
-                    title: Some(tab_title),
+                    title: Some(tab_title.clone()),
                     ..Default::default()
                 },
+            );
+            let _ = host::post_tab_message(
+                WEB_TAB_ID,
+                &session.key,
+                &json!({ "op": "title", "title": tab_title }).to_string(),
             );
             changed = true;
         }

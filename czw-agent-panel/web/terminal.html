@@ -15,6 +15,23 @@
   .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--openidea-success, #42c776); }
   .dot.error { background: var(--openidea-danger, #ef6262); }
   .status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tab-title {
+    flex: 0 1 auto; min-width: 40px; max-width: 40%;
+    overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+    padding: 3px 8px;
+    border-radius: 4px;
+    color: var(--openidea-fg, #d7dae0);
+    font-size: 12px; font-weight: 600;
+    cursor: text;
+  }
+  .tab-title:hover { background: var(--openidea-bg-hover, rgba(255, 255, 255, .08)); }
+  .tab-title input {
+    width: 160px; height: 20px; padding: 0 4px; margin: 0;
+    font: inherit; color: inherit;
+    background: var(--openidea-bg-input, rgba(255, 255, 255, .06));
+    border: 1px solid var(--openidea-focus-ring, var(--openidea-accent, #4c8dff));
+    border-radius: 4px; outline: none;
+  }
   #terminal { flex: 1 1 auto; min-height: 0; }
   /* padding 放在 .xterm 上：FitAddon 会从元素自身 padding 计算可用高度，
      放在 #terminal 上会被算漏（多算一行，底部被截）；底部略多留一点空间。 */
@@ -24,18 +41,70 @@
 </head>
 <body>
 <div class="terminal-page">
-  <div class="toolbar"><span id="dot" class="dot"></span><span id="status" class="status">正在启动终端…</span></div>
+  <div class="toolbar"><span id="title" class="tab-title" title="双击修改标题">新会话</span><span id="dot" class="dot"></span><span id="status" class="status">正在启动终端…</span></div>
   <div id="terminal"></div>
 </div>
 <script src="./xterm.js"></script>
 <script src="./addon-fit.js"></script>
 <script>
 (() => {
-  const state = { params: null, terminal: null, fit: null, sid: "main", shellIndex: -1, fallback: false, ended: false };
+  const state = { params: null, terminal: null, fit: null, sid: "main", shellIndex: -1, fallback: false, ended: false, title: "" };
   const statusEl = document.getElementById("status");
   const dotEl = document.getElementById("dot");
+  const titleEl = document.getElementById("title");
   const setStatus = (text, error = false) => { statusEl.textContent = text; dotEl.classList.toggle("error", error); };
   const post = (message) => window.openidea.postMessage(JSON.stringify(message));
+  let renaming = false;
+  const setTitle = (text) => {
+    const value = String(text || "").trim() || "新会话";
+    state.title = value;
+    titleEl.textContent = value;
+    document.title = value;
+  };
+  const startRename = () => {
+    if (renaming) return;
+    renaming = true;
+    const current = state.title || titleEl.textContent || "";
+    const input = document.createElement("input");
+    input.value = current;
+    input.maxLength = 40;
+    titleEl.textContent = "";
+    titleEl.appendChild(input);
+    input.focus();
+    input.select();
+    let done = false;
+    const finish = (commit) => {
+      if (done) return;
+      done = true;
+      renaming = false;
+      const next = input.value.trim();
+      setTitle(current);
+      if (commit && next && next !== current) {
+        setTitle(next);
+        post({ op: "rename", title: next });
+      }
+    };
+    input.addEventListener("keydown", (event) => {
+      event.stopPropagation();
+      if (event.key === "Enter") { event.preventDefault(); finish(true); }
+      else if (event.key === "Escape") { event.preventDefault(); finish(false); }
+    });
+    input.addEventListener("blur", () => finish(false));
+    input.addEventListener("mousedown", (event) => event.stopPropagation());
+  };
+  // 用 mousedown 时间戳判断双击：沙箱 iframe 里 dblclick 有时不派发。
+  let lastDownAt = 0;
+  titleEl.addEventListener("mousedown", (event) => {
+    if (event.button !== 0) return;
+    const now = Date.now();
+    if (now - lastDownAt < 400) {
+      lastDownAt = 0;
+      event.preventDefault();
+      startRename();
+    } else {
+      lastDownAt = now;
+    }
+  });
   const dimensions = () => {
     state.fit && state.fit.fit();
     const cols = Math.max(2, Math.min(500, state.terminal.cols || 100));
@@ -83,6 +152,10 @@
     try { message = JSON.parse(raw); } catch (_) { return; }
     if (message && message.op === "input" && typeof message.data === "string" && !state.ended) {
       post({ op: "pty-input", sessionId: state.sid, data: message.data });
+      return;
+    }
+    if (message && message.op === "title" && typeof message.title === "string") {
+      if (!renaming) setTitle(message.title);
       return;
     }
     if (!message || typeof message.op !== "string") return;
@@ -137,7 +210,7 @@
     state.terminal.onData((data) => { if (!state.ended) post({ op: "pty-input", sessionId: state.sid, data }); });
     const tab = await window.openidea.tab.get();
     state.params = JSON.parse(tab && tab.params ? tab.params : "{}");
-    document.title = tab && tab.title ? tab.title : (state.params.title || "智能体终端");
+    setTitle(tab && tab.title ? tab.title : (state.params.title || "新会话"));
     if (!state.params.program) { setStatus("缺少启动命令", true); return; }
     setStatus("正在启动 " + state.params.program + "…");
     spawn(state.params.program, Array.isArray(state.params.args) ? state.params.args : [], "main");
