@@ -15,8 +15,10 @@
   .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--openidea-success, #42c776); }
   .dot.error { background: var(--openidea-danger, #ef6262); }
   .status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #terminal { flex: 1 1 auto; min-height: 0; padding: 8px 10px; }
-  .xterm { height: 100%; }
+  #terminal { flex: 1 1 auto; min-height: 0; }
+  /* padding 放在 .xterm 上：FitAddon 会从元素自身 padding 计算可用高度，
+     放在 #terminal 上会被算漏（多算一行，底部被截）；底部略多留一点空间。 */
+  .xterm { height: 100%; padding: 8px 10px 16px; }
   .xterm-viewport { overflow-y: auto !important; }
 </style>
 </head>
