@@ -71,9 +71,10 @@
     if (state.ended) return;
     state.ended = true;
     setStatus("终端已停止", false);
-    // 页面关闭时宿主未必还有机会回传 pty-exit，先显式同步会话状态，再销毁 PTY。
+    // 宿主在 Web Tab 卸载/关闭时会自动杀掉该 frame 的 PTY，无需手动 pty-kill。
+    // 这里只补发一次 session-exit，作为 tab-closed 事件未送达时的兜底，
+    // 让会话列表能立即从“运行中”切到“已停止”。
     post({ op: "session-exit", exitCode: null });
-    post({ op: "pty-kill", sessionId: state.sid });
   };
   const handleHostMessage = (raw) => {
     let message;

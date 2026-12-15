@@ -1,7 +1,7 @@
 id = "antlord.agent-panel"
-name = "智能体会话"
+name = "antlord-agents"
 version = "0.1.0"
-description = "侧边栏智能体会话：为 Claude Code 等 CLI 智能体配置名称、命令和参数，一键打开终端启动，并按项目隔离管理会话。"
+description = "侧边栏antlord-agents：为 Claude Code 等 CLI 智能体配置名称、命令和参数，一键打开终端启动，并按项目隔离管理会话。"
 # 插件自己的图标（设置 › 插件、市场里显示）。
 icon = "icons/agents.svg"
 authors = []
@@ -45,7 +45,7 @@ optional = [
 
 [[contributes.views]]
 id = "agent-sessions"
-title = "智能体会话"
+title = "antlord-agents"
 # 侧边栏图标用包内的 SVG（icons/agents.svg，已去掉 DTD/实体，单色 currentColor）。
 icon = "icons/agents.svg"
 location = "right"
@@ -64,24 +64,31 @@ web = "web/settings.html"
 width = 760
 height = 620
 
+[[contributes.dialogs]]
+id = "agents-picker"
+title = "选择智能体"
+web = "web/picker.html"
+width = 520
+height = 420
+
 [[contributes.commands]]
 id = "new"
-title = "智能体会话: 新建会话"
-category = "智能体会话"
+title = "antlord-agents: 新建会话"
+category = "antlord-agents"
 
 [[contributes.commands]]
 id = "configure"
-title = "智能体会话: 配置智能体"
-category = "智能体会话"
+title = "antlord-agents: 配置智能体"
+category = "antlord-agents"
 
 [[contributes.commands]]
 id = "open"
-title = "智能体会话: 打开面板"
-category = "智能体会话"
+title = "antlord-agents: 打开面板"
+category = "antlord-agents"
 
 # 第二个入口：状态栏上的按钮，点一下就把面板叫到前面。
 [[contributes.statusBar]]
 id = "agent-panel"
 text = "智能体"
 command = "open"
-tooltip = "打开智能体会话面板"
+tooltip = "打开antlord-agents面板"

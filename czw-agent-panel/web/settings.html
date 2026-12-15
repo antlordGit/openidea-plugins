@@ -13,62 +13,125 @@
     font-size: 13px; line-height: 1.45;
     color: var(--openidea-fg, #cdd3dd);
     background: var(--openidea-bg, #1e1f22);
+    -webkit-font-smoothing: antialiased;
   }
-  .agents { flex: 1 1 auto; overflow-y: auto; padding: 12px 16px 10px; }
+
+  .agents { flex: 1 1 auto; overflow-y: auto; padding: 14px 20px 10px; }
+
   .card {
     position: relative;
-    margin-bottom: 8px; padding: 10px 32px 8px 12px;
+    margin-bottom: 10px; padding: 14px;
     background: var(--openidea-bg-elevated, rgba(255, 255, 255, 0.03));
     border: 1px solid var(--openidea-border, rgba(255, 255, 255, 0.1));
-    border-radius: 8px;
+    border-radius: 10px;
+    transition: border-color 0.12s ease;
   }
+  .card:hover { border-color: var(--openidea-border-button, rgba(255, 255, 255, 0.18)); }
   .card.invalid { border-color: var(--openidea-danger, #f85149); }
-  .row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
-  .row:last-child { margin-bottom: 0; }
-  .row .pick {
-    flex: 0 0 auto; height: var(--openidea-h-field, 26px); padding: 0 8px; font: inherit; cursor: pointer;
-    color: var(--openidea-fg, #cdd3dd);
-    background: var(--openidea-bg-button, rgba(255, 255, 255, 0.06));
-    border: 1px solid var(--openidea-border-button, rgba(255, 255, 255, 0.16));
-    border-radius: var(--openidea-radius-control, 6px);
+
+  /* 卡片头部：图标预览 + 名称（当标题用）+ 删除。 */
+  .card-head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+  .preview {
+    flex: 0 0 auto; width: 30px; height: 30px;
+    display: inline-flex; align-items: center; justify-content: center;
+    overflow: hidden; border-radius: 8px;
+    background: var(--openidea-bg-input, rgba(255, 255, 255, 0.05));
+    color: var(--openidea-fg-muted, #8b93a1);
+    font-size: 13px; font-weight: 600;
   }
-  .row .pick:hover { background: var(--openidea-bg-hover, rgba(255, 255, 255, 0.1)); }
-  label { flex: 0 0 76px; font-size: 12px; color: var(--openidea-fg-muted, #8b93a1); text-align: right; }
+  .preview img { display: block; width: 100%; height: 100%; object-fit: contain; }
+  .card-head .name {
+    flex: 1 1 auto; min-width: 0;
+    height: 30px; padding: 0 8px;
+    font: inherit; font-size: 14px; font-weight: 600;
+    color: inherit;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    outline: none;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+  .card-head .name:hover { background: var(--openidea-bg-input, rgba(255, 255, 255, 0.04)); }
+  .card-head .name:focus {
+    background: var(--openidea-bg-input, rgba(255, 255, 255, 0.05));
+    border-color: var(--openidea-focus-ring, var(--openidea-accent, #4c8dff));
+  }
+  .card-head .name::placeholder { color: var(--openidea-fg-faint, #7a8290); font-weight: 500; }
+
+  .card .drop {
+    flex: 0 0 auto;
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 24px; height: 24px; padding: 0; line-height: 1; font-size: 15px;
+    border: 0; border-radius: 6px; cursor: pointer;
+    color: var(--openidea-fg-faint, #7a8290); background: transparent;
+    transition: color 0.12s ease, background 0.12s ease;
+  }
+  .card .drop:hover { color: var(--openidea-danger, #f85149); background: var(--openidea-bg-hover, rgba(255, 255, 255, 0.08)); }
+
+  /* 字段：两列网格；图标行占满整行。 */
+  .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; }
+  .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .field.wide { grid-column: 1 / -1; }
+  .field label {
+    font-size: 11px; line-height: 1.2;
+    color: var(--openidea-fg-muted, #8b93a1);
+  }
+  .control { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .control input { flex: 1 1 auto; min-width: 0; }
+
   input {
-    flex: 1 1 auto; min-width: 0; height: var(--openidea-h-field, 26px); padding: 0 8px; font: inherit;
+    height: 30px; padding: 0 10px; font: inherit;
     color: inherit;
     background: var(--openidea-bg-input, rgba(255, 255, 255, 0.05));
     border: 1px solid var(--openidea-border, rgba(255, 255, 255, 0.13));
-    border-radius: var(--openidea-radius-control, 6px); outline: none;
+    border-radius: 6px; outline: none;
+    transition: border-color 0.12s ease, background 0.12s ease;
   }
+  input:hover { border-color: var(--openidea-border-button, rgba(255, 255, 255, 0.2)); }
   input:focus { border-color: var(--openidea-focus-ring, var(--openidea-accent, #4c8dff)); }
-  input.mono { font-family: var(--openidea-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); }
-  .card .drop {
-    position: absolute; right: 8px; top: 6px;
-    width: 20px; height: 20px; padding: 0; line-height: 18px; font-size: 14px;
-    border: 0; border-radius: 4px; cursor: pointer;
-    color: var(--openidea-fg-faint, #7a8290); background: transparent;
-  }
-  .card .drop:hover { color: var(--openidea-danger, #f85149); background: var(--openidea-bg-hover, rgba(255, 255, 255, 0.08)); }
-  .card .example { margin: 6px 0 0 74px; font-size: 11px; line-height: 1.5; color: var(--openidea-fg-faint, #7a8290); word-break: break-all; }
+  input.mono { font-family: var(--openidea-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 12px; }
+  input::placeholder { color: var(--openidea-fg-faint, #7a8290); }
 
-  .nothing { padding: 28px 8px; text-align: center; color: var(--openidea-fg-muted, #8b93a1); font-size: 12px; }
+  .control .pick {
+    flex: 0 0 auto; height: 30px; padding: 0 10px; font: inherit; font-size: 12px; cursor: pointer;
+    white-space: nowrap;
+    color: var(--openidea-fg, #cdd3dd);
+    background: var(--openidea-bg-button, rgba(255, 255, 255, 0.06));
+    border: 1px solid var(--openidea-border-button, rgba(255, 255, 255, 0.16));
+    border-radius: 6px;
+    transition: background 0.12s ease;
+  }
+  .control .pick:hover { background: var(--openidea-bg-hover, rgba(255, 255, 255, 0.1)); }
+
+  .example {
+    margin-top: 10px; padding-top: 10px;
+    border-top: 1px solid var(--openidea-border, rgba(255, 255, 255, 0.08));
+    font-family: var(--openidea-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 11px; line-height: 1.5; color: var(--openidea-fg-faint, #7a8290);
+    word-break: break-all;
+  }
+  .example:empty { display: none; }
+
+  .nothing { padding: 48px 8px; text-align: center; color: var(--openidea-fg-muted, #8b93a1); font-size: 12px; }
 
   footer {
-    flex: 0 0 auto; display: flex; align-items: center; justify-content: flex-end; gap: 10px;
-    padding: 6px 16px 0;
+    flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
+    padding: 12px 20px;
+    border-top: 1px solid var(--openidea-border, rgba(255, 255, 255, 0.08));
   }
   .status { flex: 1 1 auto; font-size: 12px; color: var(--openidea-fg-muted, #8b93a1); }
   .status.error { color: var(--openidea-danger, #f85149); }
   .status.ok { color: var(--openidea-success, #3fb950); }
   button.action {
-    height: var(--openidea-h-button, 28px); padding: 0 14px; font: inherit; cursor: pointer;
+    height: 30px; padding: 0 14px; font: inherit; font-weight: 500; cursor: pointer;
     color: var(--openidea-fg, #cdd3dd);
-    background: var(--openidea-bg-button, rgba(255, 255, 255, 0.06));
+    background: transparent;
     border: 1px solid var(--openidea-border-button, rgba(255, 255, 255, 0.16));
-    border-radius: var(--openidea-radius-control, 6px);
+    border-radius: 6px;
+    transition: background 0.12s ease;
   }
-  button.action:hover { background: var(--openidea-bg-hover, rgba(255, 255, 255, 0.1)); }
+  button.action:hover { background: var(--openidea-bg-hover, rgba(255, 255, 255, 0.08)); }
+  button.action:focus-visible { border-color: var(--openidea-focus-ring, var(--openidea-accent, #4c8dff)); outline: none; }
   button.action.primary {
     color: var(--openidea-fg-button-primary, #fff);
     background: var(--openidea-bg-button-primary, var(--openidea-accent, #4c8dff));
@@ -78,6 +141,7 @@
 
   .agents::-webkit-scrollbar { width: 10px; }
   .agents::-webkit-scrollbar-thumb { background: var(--openidea-border, rgba(255, 255, 255, 0.14)); border-radius: 5px; }
+  .agents::-webkit-scrollbar-thumb:hover { background: var(--openidea-fg-faint, rgba(255, 255, 255, 0.25)); }
 </style>
 </head>
 <body>
@@ -85,8 +149,8 @@
 
 <footer>
   <span class="status" id="status"></span>
-  <button class="action primary" id="save">保存</button>
   <button class="action" id="add">＋ 添加智能体</button>
+  <button class="action primary" id="save">保存</button>
 </footer>
 
 <script>
@@ -126,21 +190,38 @@
     return node;
   }
 
-  function field(labelText, value, placeholder, mono) {
-    var row = element('div', 'row');
-    row.appendChild(element('label', '', labelText));
+  function field(labelText, value, placeholder, mono, wide) {
+    var box = element('div', 'field' + (wide ? ' wide' : ''));
+    box.appendChild(element('label', '', labelText));
+    var control = element('div', 'control');
     var input = element('input');
     input.value = value || '';
     input.placeholder = placeholder || '';
     input.spellcheck = false;
     input.autocomplete = 'off';
     if (mono) input.className = 'mono';
-    row.appendChild(input);
-    return { row: row, input: input };
+    control.appendChild(input);
+    box.appendChild(control);
+    return { box: box, control: control, input: input };
   }
 
   function iconDisplay(value) {
     return /^data:image\/png;base64,/.test(value || '') ? '已上传 PNG 图标' : (value || '');
+  }
+
+  // 图标预览地址：PNG data URI 直接用；包内 SVG 相对路径拼成 ../icons/...。
+  function iconSrc(value) {
+    var path = String(value || '').trim();
+    if (/^data:image\/png;base64,[A-Za-z0-9+/]+=*$/.test(path)) return path;
+    if (!path || path.charAt(0) === '/' || path.indexOf('\\') >= 0 || path.indexOf(':') >= 0 || !/\.svg$/i.test(path)) return '';
+    var parts = path.split('/');
+    if (parts.some(function (part) { return !part || part === '.' || part === '..'; })) return '';
+    return '../' + parts.map(function (part) { return encodeURIComponent(part); }).join('/');
+  }
+
+  function initialOf(name) {
+    var text = String(name || '').trim();
+    return text ? text.charAt(0).toUpperCase() : '?';
   }
 
   function bytesToBase64(data) {
@@ -171,11 +252,14 @@
         return;
       }
       try {
-        var value = 'data:image/png;base64,' + bytesToBase64(file.data);
-        if (value.length > 4 * 1024 * 1024) {
-          setStatus('PNG 图标不能超过约 3 MB。', 'error');
+        var bytes = file.data instanceof Uint8Array ? file.data : new Uint8Array(file.data);
+        if (bytes.length < 8 || bytes.length > 32 * 1024
+          || bytes[0] !== 0x89 || bytes[1] !== 0x50 || bytes[2] !== 0x4e || bytes[3] !== 0x47
+          || bytes[4] !== 0x0d || bytes[5] !== 0x0a || bytes[6] !== 0x1a || bytes[7] !== 0x0a) {
+          setStatus('请选择有效的 PNG 图标，解码后不能超过 32 KiB。', 'error');
           return;
         }
+        var value = 'data:image/png;base64,' + bytesToBase64(bytes);
         icon.input._iconValue = value;
         icon.input._displayValue = '已上传 PNG 图标';
         icon.input.value = icon.input._displayValue;
@@ -192,10 +276,30 @@
   function card(agent, index) {
     var node = element('div', 'card');
 
-    var name = field('名称', agent.name, '例如 Claude Code');
+    // 头部：图标预览 + 名称（卡片标题）+ 删除按钮。
+    var head = element('div', 'card-head');
+    var preview = element('span', 'preview');
+    var nameInput = element('input', 'name');
+    nameInput.value = agent.name || '';
+    nameInput.placeholder = '名称，例如 Claude Code';
+    nameInput.spellcheck = false;
+    nameInput.autocomplete = 'off';
+
+    var remove = element('button', 'drop', '×');
+    remove.type = 'button';
+    remove.title = '删除这个智能体';
+    remove.addEventListener('click', function () {
+      agents.splice(index, 1);
+      render();
+    });
+    head.appendChild(preview);
+    head.appendChild(nameInput);
+    head.appendChild(remove);
+    node.appendChild(head);
+
     var command = field('命令', agent.command, '例如 claude、codex、npx', true);
     var args = field('参数', agent.args, '例如 --dangerously-skip-permissions', true);
-    var icon = field('图标', iconDisplay(agent.icon), 'SVG 路径或上传 PNG', true);
+    var icon = field('图标', iconDisplay(agent.icon), 'SVG 路径或上传 PNG', true, true);
     icon.input._iconValue = agent.icon || '';
     icon.input._displayValue = icon.input.value;
     var pick = element('button', 'pick', '上传 PNG');
@@ -204,28 +308,42 @@
     pick.addEventListener('click', function () {
       choosePng(icon);
     });
-    icon.row.appendChild(pick);
+    icon.control.appendChild(pick);
 
-    var remove = element('button', 'drop', '×');
-    remove.title = '删除这个智能体';
-    remove.addEventListener('click', function () {
-      agents.splice(index, 1);
-      render();
-    });
-
-    node.appendChild(remove);
-    node.appendChild(name.row);
-    node.appendChild(command.row);
-    node.appendChild(args.row);
-    node.appendChild(icon.row);
+    var fields = element('div', 'fields');
+    fields.appendChild(command.box);
+    fields.appendChild(args.box);
+    fields.appendChild(icon.box);
+    node.appendChild(fields);
 
     var example = element('div', 'example');
     node.appendChild(example);
 
+    // 预览：PNG data URI 或包内 SVG 显示缩略图，空或加载失败时显示名称首字母。
+    function updatePreview() {
+      var raw = icon.input._iconValue !== undefined ? icon.input._iconValue : icon.input.value;
+      var src = iconSrc(raw);
+      preview.textContent = '';
+      if (src) {
+        var img = element('img');
+        img.alt = '';
+        var failed = false;
+        img.addEventListener('error', function () {
+          if (failed) return;
+          failed = true;
+          preview.textContent = initialOf(nameInput.value);
+        });
+        img.src = src;
+        preview.appendChild(img);
+      } else {
+        preview.textContent = initialOf(nameInput.value);
+      }
+    }
+
     function sync() {
       agents[index] = {
         id: agent.id || '',
-        name: name.input.value,
+        name: nameInput.value,
         command: command.input.value,
         args: args.input.value,
         icon: icon.input._iconValue !== undefined ? icon.input._iconValue : icon.input.value
@@ -240,9 +358,10 @@
         example.textContent = '';
       }
       node.className = 'card';
+      updatePreview();
     }
 
-    [name.input, command.input, args.input, icon.input].forEach(function (input) {
+    [nameInput, command.input, args.input, icon.input].forEach(function (input) {
       input.addEventListener('input', function () {
         if (input === icon.input && input.value !== input._displayValue) {
           input._iconValue = input.value;

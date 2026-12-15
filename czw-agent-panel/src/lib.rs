@@ -1,4 +1,4 @@
-//! 智能体会话：右侧边栏的会话面板。
+//! antlord-agents：右侧边栏的会话面板。
 //!
 //! 用户配置若干 CLI 智能体（名称、命令、参数，例如 claude /
 //! --dangerously-skip-permissions）；点 + 选中一个智能体后，插件在主体编辑器区域打开
@@ -12,15 +12,15 @@ use openidea_plugin::host;
 use openidea_plugin::views::{
     Body, Button, TabPlacement, View, ViewEvent, Viewport, Views, WebTab, WebTabPatch,
 };
-use openidea_plugin::{
-    Error, Event, Invocation, NotificationLevel, PickItem, Plugin, register_plugin,
-};
+use openidea_plugin::{Error, Event, Invocation, NotificationLevel, Plugin, register_plugin};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// 视图、配置对话框与存储键。
 const VIEW: &str = "agent-sessions";
 const DIALOG: &str = "agents-settings";
+/// 带图标的智能体选择对话框。
+const PICKER: &str = "agents-picker";
 const AGENTS_KEY: &str = "agents";
 const SESSIONS_PREFIX: &str = "sessions:";
 /// 新会话的标题；主体区域标签页只显示这个纯标题。
@@ -93,7 +93,7 @@ struct Agent {
     /// 用户原样填写的参数串，启动时按 shell 规则拆分。
     #[serde(default)]
     args: String,
-    /// 插件包内的相对 SVG 图标路径，例如 `icons/claude.svg`。
+    /// 插件包内的相对 SVG 路径，或上传后保存的 PNG 数据 URI。
     #[serde(default)]
     icon: String,
 }
@@ -117,7 +117,7 @@ struct Session {
     /// 智能体显示名。
     #[serde(default)]
     agent: String,
-    /// 创建会话时使用的插件包内 SVG 图标路径。
+    /// 创建会话时使用的 SVG 路径或 PNG 数据 URI。
     #[serde(default)]
     icon: String,
     #[serde(default)]
@@ -253,8 +253,8 @@ impl Views for AgentPanel {
         _viewport: Option<Viewport>,
         ctx: &Invocation,
     ) -> Result<View, Error> {
-        if view == DIALOG {
-            // 配置对话框是 web 页，框架不会问这里；旧宿主万一问了也不报错。
+        if view == DIALOG || view == PICKER {
+            // 配置和选择对话框都是 web 页，框架不会问这里；旧宿主万一问了也不报错。
             return Ok(View::message(""));
         }
         if view != VIEW {
@@ -268,7 +268,6 @@ impl Views for AgentPanel {
         Ok(View::new(Body::Html(html))
             .button(Button::new("configure", "配置智能体").icon("settings"))
             .button(Button::new("refresh", "刷新").icon("refresh"))
-            .button(Button::new("select-all", "全选"))
             .button(Button::new("new", "新建会话").icon("plus")))
     }
 
@@ -289,8 +288,34 @@ impl Views for AgentPanel {
                 ViewEvent::Message(text) => self.panel_message(&text, ctx),
                 _ => Ok(()),
             },
+            WEB_TAB_ID => {
+                if let Some(key) = event.tab_closed() {
+                    // 用户直接关闭主体区域的 Web Tab 时，宿主会杀掉该 Tab 的 PTY 并派发
+                    // tab-closed。这里立即把对应会话标记为已停止并刷新面板；即便 key
+                    // 匹配不到（例如会话刚被删除），也推一次数据，保证面板不残留“运行中”。
+                    mark_session_stopped(ctx, &key);
+                    push_sessions(ctx);
+                    watch_running_sessions(ctx);
+                    return Ok(());
+                }
+                if let Some(message) = event.tab_message() {
+                    let stopped = serde_json::from_str::<Value>(&message.text)
+                        .ok()
+                        .filter(|value| value["op"].as_str() == Some("session-exit"))
+                        .is_some_and(|_| mark_session_stopped(ctx, &message.key));
+                    if stopped {
+                        push_sessions(ctx);
+                        watch_running_sessions(ctx);
+                    }
+                }
+                Ok(())
+            }
             DIALOG => match event {
                 ViewEvent::Message(text) => dialog_message(&text),
+                _ => Ok(()),
+            },
+            PICKER => match event {
+                ViewEvent::Message(text) => self.picker_message(&text, ctx),
                 _ => Ok(()),
             },
             _ => Err(Error::NotFound(view.into())),
@@ -299,37 +324,45 @@ impl Views for AgentPanel {
 }
 
 impl AgentPanel {
-    /// + 号：列出已配置的智能体，选一个就开终端启动。
-    fn pick_agent(&mut self, ctx: &Invocation) -> Result<(), Error> {
+    /// + 号：打开带图标的智能体选择对话框。
+    fn pick_agent(&mut self, _ctx: &Invocation) -> Result<(), Error> {
         let agents = load_agents();
         if agents.is_empty() {
             host::notify(
                 NotificationLevel::Info,
-                "智能体会话",
+                "antlord-agents",
                 "还没有配置智能体。先添加名称、命令和参数，例如 claude 和 --dangerously-skip-permissions。",
             );
             return host::reveal_view(DIALOG);
         }
-        let items: Vec<PickItem> = agents
-            .iter()
-            .map(|agent| {
-                let line = command_line(&agent.command, &parse_args(&agent.args));
-                PickItem::new(&agent.id, &agent.name).description(&line)
-            })
-            .collect();
-        let Some(chosen) = host::pick("选择智能体", &items)? else {
+        host::reveal_view(PICKER)?;
+        push_picker_agents(&agents)
+    }
+
+    /// 处理选择对话框的加载和选择消息。只接受当前配置中的智能体 id。
+    fn picker_message(&mut self, text: &str, ctx: &Invocation) -> Result<(), Error> {
+        let Ok(message) = serde_json::from_str::<Value>(text) else {
             return Ok(());
         };
-        let Some(agent) = agents.into_iter().find(|agent| agent.id == chosen) else {
-            return Ok(());
-        };
-        self.launch(&agent, ctx)
+        match message.get("op").and_then(Value::as_str) {
+            Some("load") => push_picker_agents(&load_agents()),
+            Some("select") => {
+                let Some(id) = message.get("id").and_then(Value::as_str) else {
+                    return Ok(());
+                };
+                let Some(agent) = load_agents().into_iter().find(|agent| agent.id == id) else {
+                    return Ok(());
+                };
+                self.launch(&agent, ctx)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// 开一个终端并立即启动该智能体，然后在面板里加一条会话。
     fn launch(&mut self, agent: &Agent, ctx: &Invocation) -> Result<(), Error> {
         if ctx.project().is_none() {
-            return Err("请先打开一个项目，再启动智能体会话。".into());
+            return Err("请先打开一个项目，再启动antlord-agents。".into());
         }
         // 会话 id 由智能体分配，插件事后按「id 命令」去它的存储里取。
         let args = parse_args(&agent.args);
@@ -366,12 +399,12 @@ impl AgentPanel {
         };
         let session = sessions[index].clone();
         let tab = session_tab_title(&session);
-        // 已停止：先想办法拿到它自己的会话 id，用来恢复历史对话；
-        // 拿不到就不带 --resume，先问一句要不要重新开一个新会话。
+        // 每次点击都先尝试绑定智能体自己的会话 id。若标签仍在，open_web_tab
+        // 只会聚焦它，不会重载页面；若标签已被关闭，则新页面会用 --resume
+        // 启动，从而同时覆盖“关闭事件丢失”和“已停止会话”两种情况。
         let mut fresh_start = false;
-        let args = if session.running {
-            parse_args(&session.args)
-        } else if let Some(profile) = profile_for(&session.command) {
+        let mut sid_changed = false;
+        let args = if let Some(profile) = profile_for(&session.command) {
             if sessions[index].sid.is_empty()
                 && let Some(root) = project_root(ctx)
             {
@@ -383,9 +416,14 @@ impl AgentPanel {
                     sessions[index].created_ms,
                 ) {
                     sessions[index].sid = sid;
+                    sid_changed = true;
                 }
             }
-            if sessions[index].sid.is_empty() {
+            if !sessions[index].sid.is_empty() {
+                with_id(profile.resume_args, &sessions[index].sid)
+            } else if session.running {
+                parse_args(&session.args)
+            } else {
                 let question = format!(
                     "找不到「{} · {}」的会话 id，无法恢复历史对话。\n是否重新开启一个新的会话？",
                     session.title, session.agent
@@ -396,8 +434,6 @@ impl AgentPanel {
                 fresh_start = true;
                 sessions[index].sid.clear();
                 parse_args(&session.args)
-            } else {
-                with_id(profile.resume_args, &sessions[index].sid)
             }
         } else {
             parse_args(&session.args)
@@ -406,7 +442,7 @@ impl AgentPanel {
         let configured_agents = load_agents();
         let icon = effective_session_icon(&session, &configured_agents);
         let op = open_agent_terminal(&session.key, &tab, &session.command, &args, &icon)?;
-        if !session.running || session.op != op || fresh_start {
+        if !session.running || session.op != op || fresh_start || sid_changed {
             sessions[index].running = true;
             sessions[index].op = op;
             save_sessions(ctx, &sessions)?;
@@ -766,6 +802,23 @@ fn push_sessions(ctx: &Invocation) {
     let _ = host::post_view_message(VIEW, &json!({ "op": "data", "data": data }).to_string());
 }
 
+/// 把当前配置推给带图标的智能体选择对话框。
+fn push_picker_agents(agents: &[Agent]) -> Result<(), Error> {
+    let agents: Vec<Value> = agents
+        .iter()
+        .map(|agent| {
+            json!({
+                "id": agent.id,
+                "name": agent.name,
+                "command": agent.command,
+                "args": agent.args,
+                "icon": agent.icon,
+            })
+        })
+        .collect();
+    host::post_view_message(PICKER, &json!({ "op": "state", "agents": agents }).to_string())
+}
+
 /// 配置对话框的状态回执。
 fn post_dialog_state(status: &str) -> Result<(), Error> {
     let agents: Vec<Value> = load_agents()
@@ -1119,16 +1172,33 @@ fn is_svg_icon_path(path: &str) -> bool {
 }
 
 fn is_png_icon_data(value: &str) -> bool {
+    const MAX_DECODED_BYTES: usize = 32 << 10;
+    const PNG_BASE64_PREFIX: &str = "iVBORw0KGgo";
+
     let value = value.trim();
     let Some(payload) = value.strip_prefix("data:image/png;base64,") else {
         return false;
     };
-    !payload.is_empty()
-        && payload.len() <= 4 * 1024 * 1024
-        && payload.len() % 4 == 0
-        && payload
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+    if payload.is_empty() || payload.len() % 4 != 0 {
+        return false;
+    }
+    let padding = payload
+        .bytes()
+        .rev()
+        .take_while(|byte| *byte == b'=')
+        .count();
+    if padding > 2 {
+        return false;
+    }
+    let body = &payload[..payload.len() - padding];
+    if !body
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
+    {
+        return false;
+    }
+    let decoded_len = payload.len() / 4 * 3 - padding;
+    decoded_len <= MAX_DECODED_BYTES && payload.starts_with(PNG_BASE64_PREFIX)
 }
 
 fn is_valid_icon_value(value: &str) -> bool {
@@ -1363,6 +1433,18 @@ mod tests {
     }
 
     #[test]
+    fn png_icon_data_matches_openidea_limits() {
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+        assert!(is_png_icon_data(png));
+        assert!(is_valid_icon_value(png));
+        assert!(!is_png_icon_data("data:image/png;base64,AAAA"));
+        assert!(!is_png_icon_data("data:image/png;base64,iVBORw0KGgo=AAA"));
+
+        let oversized = format!("data:image/png;base64,iVBORw0KGgo{}", "A".repeat(43_689));
+        assert!(!is_png_icon_data(&oversized));
+    }
+
+    #[test]
     fn titles_are_cleaned_before_saving() {
         assert_eq!(clean_title("  登录重构 "), Some("登录重构".to_string()));
         assert_eq!(clean_title("a\u{7}b\nc"), Some("abc".to_string()));
@@ -1412,13 +1494,6 @@ mod host_tests {
             .cloned()
             .unwrap_or_default();
         serde_json::from_str(&raw).unwrap_or_default()
-    }
-
-    fn tab_event(kind: &str, data: Value) -> Event {
-        Event::Other {
-            kind: kind.to_owned(),
-            data: data.to_string(),
-        }
     }
 
     #[test]
@@ -1526,10 +1601,13 @@ mod host_tests {
         panel.run_command("new", &ctx, None).unwrap();
         panel.run_command("new", &ctx, None).unwrap();
         let sessions = stored_sessions(&mock);
-        panel.handle_events(
-            &[tab_event("tab-closed", json!({ "key": sessions[0].key }))],
-            &ctx,
-        );
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_closed(sessions[0].key.clone()),
+                &ctx,
+            )
+            .unwrap();
         let after = stored_sessions(&mock);
         assert!(
             !after
@@ -1555,10 +1633,65 @@ mod host_tests {
         let mut panel = AgentPanel::default();
         panel.run_command("new", &ctx, None).unwrap();
         let session = stored_sessions(&mock)[0].clone();
-        panel.handle_events(&[tab_event("tab-message", json!({
-            "key": session.key, "text": json!({ "op": "session-exit", "exitCode": 0 }).to_string()
-        }))], &ctx);
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_message(
+                    session.key,
+                    json!({ "op": "session-exit", "exitCode": 0 }).to_string(),
+                ),
+                &ctx,
+            )
+            .unwrap();
         assert!(!stored_sessions(&mock)[0].running);
+    }
+
+    #[test]
+    fn uploaded_png_is_sent_as_web_tab_icon_data() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+        open_agent_terminal("agent-png", "PNG", "claude", &[], png).unwrap();
+        let tab = mock
+            .web_tabs()
+            .get(&(WEB_TAB_ID.to_owned(), "agent-png".to_owned()))
+            .cloned()
+            .unwrap();
+        assert!(tab.icon.is_none());
+        assert_eq!(tab.icon_data.as_deref(), Some(png));
+    }
+
+    #[test]
+    fn reopening_a_closed_tab_uses_the_original_session_id() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        config(&mock);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel.run_command("new", &ctx, None).unwrap();
+
+        let mut session = stored_sessions(&mock)[0].clone();
+        session.sid = "session-123".to_owned();
+        save_sessions(&ctx, &[session.clone()]).unwrap();
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_closed(session.key.clone()),
+                &ctx,
+            )
+            .unwrap();
+        assert!(!stored_sessions(&mock)[0].running);
+
+        panel
+            .handle(VIEW, ViewEvent::Message(activate(&session.id)), &ctx)
+            .unwrap();
+        let tab = mock
+            .web_tabs()
+            .get(&(WEB_TAB_ID.to_owned(), session.key.clone()))
+            .cloned()
+            .unwrap();
+        let params: TerminalTabParams =
+            serde_json::from_str(tab.params.as_deref().unwrap()).unwrap();
+        assert_eq!(params.args, vec!["--resume", "session-123"]);
+        assert!(stored_sessions(&mock)[0].running);
     }
 
     #[test]

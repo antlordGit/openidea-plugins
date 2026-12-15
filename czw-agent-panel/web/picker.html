@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>选择智能体</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex;
+    flex-direction: column;
+    padding: 16px 20px 12px;
+    color: var(--openidea-fg, #cdd3dd);
+    background: var(--openidea-bg, #1e1f22);
+    font-family: var(--openidea-font-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
+    font-size: 14px;
+    line-height: 1.45;
+  }
+
+  /* 单列列表：一行一个智能体，命令完整可读。 */
+  .agents {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    flex: 1 1 auto;
+    min-height: 0;
+    margin: 0;
+    padding: 2px;
+    list-style: none;
+    overflow-y: auto;
+  }
+  .agent {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    min-width: 0;
+    padding: 8px 10px;
+    color: inherit;
+    text-align: left;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    cursor: pointer;
+    font: inherit;
+  }
+  .agent:hover {
+    background: var(--openidea-bg-hover, rgba(255, 255, 255, 0.06));
+  }
+  .agent:focus-visible {
+    background: var(--openidea-bg-selected, rgba(255, 255, 255, 0.1));
+    border-color: var(--openidea-focus-ring, var(--openidea-accent, #4c8dff));
+    outline: none;
+  }
+
+  /* 图标槽：透明的 36px 身份位，无底色、无圆角。 */
+  .agent-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    width: 36px;
+    height: 36px;
+    overflow: hidden;
+  }
+  .agent-icon img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+  }
+  .agent-initial {
+    color: var(--openidea-fg, #cdd3dd);
+    font-size: 15px;
+    font-weight: 600;
+  }
+
+  .agent-copy { min-width: 0; flex: 1 1 auto; }
+  .agent-name {
+    display: block;
+    overflow: hidden;
+    font-size: 14px;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .agent-command {
+    display: block;
+    overflow: hidden;
+    margin-top: 1px;
+    color: var(--openidea-fg-muted, #8b93a1);
+    font-family: var(--openidea-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 12px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .empty {
+    align-self: center;
+    margin: auto 0;
+    color: var(--openidea-fg-muted, #8b93a1);
+    font-size: 13px;
+  }
+
+  .agents::-webkit-scrollbar { width: 10px; }
+  .agents::-webkit-scrollbar-thumb { background: var(--openidea-border, rgba(255, 255, 255, 0.14)); border-radius: 5px; }
+</style>
+</head>
+<body>
+<ul class="agents" id="agents"></ul>
+<script>
+(function () {
+  var HOST = window.openidea || {};
+  var listEl = document.getElementById('agents');
+  function post(message) {
+    if (typeof HOST.postMessage === 'function') HOST.postMessage(JSON.stringify(message));
+  }
+
+  function closeDialog() {
+    if (HOST.dialog && typeof HOST.dialog.close === 'function') HOST.dialog.close();
+  }
+
+  function element(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+  }
+
+  function iconUrl(value) {
+    var path = String(value || '').trim();
+    // 上传的 PNG 图标以 data URI 保存，可直接作为图片源。
+    if (/^data:image\/png;base64,[A-Za-z0-9+/]+=*$/.test(path)) return path;
+    // 包内 SVG 图标：相对路径、不含反斜杠/协议、以 .svg 结尾。
+    // 注意 JS 字符串里 '\\' 才表示一个反斜杠（与侧边栏面板的校验保持一致）。
+    if (!path || path.charAt(0) === '/' || path.indexOf('\\') >= 0 || path.indexOf(':') >= 0 || !/\.svg$/i.test(path)) return '';
+    var parts = path.split('/');
+    if (parts.some(function (part) { return !part || part === '.' || part === '..'; })) return '';
+    return '../' + parts.map(function (part) { return encodeURIComponent(part); }).join('/');
+  }
+
+  function initial(name) {
+    var text = String(name || '').trim();
+    return text ? text.charAt(0).toUpperCase() : '?';
+  }
+
+  function agentIcon(agent) {
+    var slot = element('span', 'agent-icon');
+    slot.setAttribute('aria-hidden', 'true');
+    var src = iconUrl(agent.icon);
+    if (src) {
+      var img = element('img', '');
+      img.alt = '';
+      var failed = false;
+      img.addEventListener('error', function () {
+        if (failed) return;
+        failed = true;
+        slot.textContent = '';
+        slot.appendChild(element('span', 'agent-initial', initial(agent.name)));
+      });
+      img.src = src;
+      slot.appendChild(img);
+    } else {
+      slot.appendChild(element('span', 'agent-initial', initial(agent.name)));
+    }
+    return slot;
+  }
+
+  function render(agents) {
+    listEl.textContent = '';
+    if (!agents.length) {
+      var empty = element('li', 'empty', '还没有配置智能体。先在「配置智能体」里添加一个。');
+      listEl.appendChild(empty);
+      return;
+    }
+    agents.forEach(function (agent) {
+      var li = element('li', '');
+      var button = element('button', 'agent');
+      button.type = 'button';
+      var label = agent.name || agent.command || '未命名智能体';
+      var command = [agent.command || '', agent.args || ''].filter(Boolean).join(' ');
+      button.title = label + (command ? ' — ' + command : '');
+      button.appendChild(agentIcon(agent));
+
+      var copy = element('span', 'agent-copy');
+      copy.appendChild(element('span', 'agent-name', label));
+      copy.appendChild(element('span', 'agent-command', command || '未填写命令'));
+      button.appendChild(copy);
+
+      button.addEventListener('click', function () {
+        post({ op: 'select', id: agent.id });
+        closeDialog();
+      });
+      li.appendChild(button);
+      listEl.appendChild(li);
+    });
+  }
+
+  document.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape') closeDialog();
+  });
+
+  if (typeof HOST.onMessage === 'function') {
+    HOST.onMessage(function (text) {
+      var message;
+      try { message = JSON.parse(text); } catch (error) { return; }
+      if (message && message.op === 'state') render(Array.isArray(message.agents) ? message.agents : []);
+    });
+  }
+
+  render([]);
+  post({ op: 'load' });
+})();
+</script>
+</body>
+</html>

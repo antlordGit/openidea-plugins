@@ -1,6 +1,6 @@
-# 智能体会话（antlord-agent-panel）
+# antlord-agents（antlord-agent-panel）
 
-右侧边栏的 AI 智能体会话面板：为 Claude Code、Codex、CodeBuddy 等 CLI 智能体配置名称、命令和参数。
+右侧边栏的 AI antlord-agents面板：为 Claude Code、Codex、CodeBuddy 等 CLI 智能体配置名称、命令和参数。
 每次新建会话都会在**主体编辑器区域创建一个独立窗口（Web Tab）**，这个窗口内部只实例化一个 PTY；因此一个会话对应一个窗口，一个窗口对应一个终端实例。
 
 ## 安装（开发中）
@@ -19,8 +19,8 @@ openidea-plugin link czw-agent-panel     # 然后在设置 › 插件里授权
 
 ## 用法
 
-1. 打开右侧边栏的「智能体会话」，或点状态栏的「智能体」。
-2. 工具栏可配置智能体、刷新、全选和新建会话。参数按 shell 规则拆分，支持引号和反斜杠；可为每个智能体填写插件包内的相对 SVG 图标路径。
+1. 打开右侧边栏的「antlord-agents」，或点状态栏的「智能体」。
+2. 工具栏可配置智能体、刷新、全选和新建会话。参数按 shell 规则拆分，支持引号和反斜杠；可为每个智能体填写插件包内的相对 SVG 图标路径，或点击「上传 PNG」从本机选择 PNG 图标。
 3. 点 **＋** 选择已配置的智能体：
    - 在当前项目根目录打开一个主体区域 Web Tab，标题只显示会话纯标题，标签图标显示智能体 SVG；
    - Web Tab 页面加载 xterm.js，并只创建一个属于自己的 PTY；
@@ -29,9 +29,11 @@ openidea-plugin link czw-agent-panel     # 然后在设置 › 插件里授权
 5. 双击标题可以改名；运行中的 Web Tab 会收到 `/rename 新标题` 输入。
 6. 关闭会话前只确认一次；确认后直接关闭对应 Web Tab。页面卸载会销毁它的 PTY，多个会话可以同时关闭，不需要等待前一个终端退出。
 
-## SVG 图标
+## 图标
 
-在「配置智能体」弹框的「图标（SVG）」字段中填写插件包内已经打包的相对路径，例如 `icons/claude.svg` 或本插件自带的 `icons/agents.svg`。路径必须以 `.svg` 结尾，不能是绝对路径、URL、路径穿越路径、inline SVG 内容或 `icon_data` 数据 URI；自定义 SVG 文件需要放入插件目录后随插件一起构建。未填写图标时，Web Tab 使用内置 `terminal` 图标，会话列表不显示智能体图标。
+在「配置智能体」弹框中可以直接点击「上传 PNG」，通过系统文件选择器选择 PNG 图标。插件会把图标保存为 `data:image/png;base64,...`，并同时显示在会话列表和 Web Tab 标题栏；PNG 解码后不能超过 32 KiB，尺寸还需符合 OpenIDEA Web Tab 的 1×1 至 256×256 限制。
+
+原有的插件包内 SVG 路径仍然兼容，例如 `icons/claude.svg` 或本插件自带的 `icons/agents.svg`。路径必须是相对路径、以 `.svg` 结尾，不能是绝对路径、URL、路径穿越路径或 inline SVG 内容。未填写图标时，Web Tab 使用内置 `terminal` 图标，会话列表不显示智能体图标。
 
 ## 会话 id 与标题
 
@@ -58,7 +60,7 @@ claude / codebuddy 的 `/rename` 标题会从各自的 `custom-title.json` 同�
 
 - `host::open_web_tab` 用 `agent-<id>` 作为 key，在主体区域创建或聚焦一个窗口；
 - `terminal.html` 通过官方 Web frame PTY 协议发送 `pty-spawn`、`pty-input`、`pty-resize`、`pty-kill`，并确认 `pty-data`；
-- Web Tab 标题只显示会话纯标题；PTY 退出或页面卸载时页面发出 `session-exit`，用户关闭标签时宿主发出 `tab-closed`，插件据此更新面板状态；
+- Web Tab 标题只显示会话纯标题；PTY 退出、页面卸载或 Web Tab 关闭时，插件都会把对应会话立即标记为「已停止」；
 - 批量关闭直接调用 `host::close_web_tab`，所有目标窗口立即进入关闭流程。
 
 ## 已知限制
