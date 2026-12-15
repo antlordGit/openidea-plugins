@@ -22,6 +22,10 @@ const DIALOG: &str = "agents-settings";
 /// 带图标的智能体选择对话框。
 const PICKER: &str = "agents-picker";
 const AGENTS_KEY: &str = "agents";
+/// 快捷指令是全局配置（不按项目拆分）：所有终端页面共用同一份，顺序由拖动排定。
+const QUICK_KEY: &str = "quick-commands";
+/// 快捷指令浮层拖到哪儿，所有终端页面共用同一个位置。
+const QUICK_POSITION_KEY: &str = "quick-position";
 const SESSIONS_PREFIX: &str = "sessions:";
 /// 新会话的标题；主体区域标签页只显示这个纯标题。
 const NEW_TITLE: &str = "新会话";
@@ -98,6 +102,36 @@ struct Agent {
     icon: String,
 }
 
+/// 一条快捷指令：终端页面底部的胶囊按钮，点一下就把内容输入终端并回车执行。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct QuickCommand {
+    #[serde(default)]
+    id: String,
+    /// 胶囊上显示的名称。
+    #[serde(default)]
+    name: String,
+    /// 点击后输入终端的完整命令内容。
+    #[serde(default)]
+    content: String,
+    /// 未启用的指令不会出现在终端页面，但仍然保留在配置里。
+    #[serde(default = "default_enabled")]
+    enabled: bool,
+}
+
+/// 老配置里没有这个字段时按「启用」处理。
+fn default_enabled() -> bool {
+    true
+}
+
+/// 快捷指令浮层的位置：相对终端页面左上角的 CSS 像素。
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+struct QuickPosition {
+    #[serde(default)]
+    left: f64,
+    #[serde(default)]
+    top: f64,
+}
+
 /// Web Tab 页面启动参数。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct TerminalTabParams {
@@ -106,6 +140,12 @@ struct TerminalTabParams {
     args: Vec<String>,
     title: String,
     shells: Vec<String>,
+    /// 打开页面时就已经启用的快捷指令；页面还会用 quick-load 再拉一次最新的。
+    #[serde(default)]
+    quick: Vec<QuickCommand>,
+    /// 浮层上次被拖到的位置；没拖过就是 None（默认停在右下角）。
+    #[serde(default)]
+    quick_position: Option<QuickPosition>,
 }
 
 /// 面板里的一条会话，按项目存储。
@@ -318,6 +358,24 @@ impl Views for AgentPanel {
                                     self.rename_by_key(&message.key, title, ctx)?;
                                 }
                             }
+                            // 终端页面打开或重新获得焦点时，拉一次最新的快捷指令。
+                            Some("quick-load") => {
+                                let payload = quick_commands_message();
+                                let _ = host::post_tab_message(WEB_TAB_ID, &message.key, &payload);
+                            }
+                            // 终端页面拖动排序：按页面给出的顺序保存，再广播给所有终端。
+                            Some("quick-reorder") => {
+                                let ids = string_list(&value["ids"]);
+                                reorder_quick_commands(&ids)?;
+                                push_quick_commands(ctx);
+                            }
+                            // 拖动浮层本身：记住位置，下次打开终端停在同一处。
+                            Some("quick-position") => {
+                                save_quick_position(QuickPosition {
+                                    left: value["left"].as_f64().unwrap_or_default(),
+                                    top: value["top"].as_f64().unwrap_or_default(),
+                                })?;
+                            }
                             _ => {}
                         }
                     }
@@ -325,7 +383,7 @@ impl Views for AgentPanel {
                 Ok(())
             }
             DIALOG => match event {
-                ViewEvent::Message(text) => dialog_message(&text),
+                ViewEvent::Message(text) => self.dialog_message(&text, ctx),
                 _ => Ok(()),
             },
             PICKER => match event {
@@ -659,64 +717,78 @@ impl AgentPanel {
             _ => Ok(()),
         }
     }
-}
 
-/// 配置对话框：读取当前配置、保存编辑结果。
-fn dialog_message(text: &str) -> Result<(), Error> {
-    let Ok(message) = serde_json::from_str::<Value>(text) else {
-        return Ok(());
-    };
-    match message["op"].as_str().unwrap_or_default() {
-        "load" => post_dialog_state(""),
-        "save" => {
-            let Some(list) = message["agents"].as_array() else {
-                return post_dialog_state("");
-            };
-            let mut agents: Vec<Agent> = Vec::new();
-            for (index, item) in list.iter().enumerate() {
-                let name = item["name"].as_str().unwrap_or_default().trim();
-                let command = item["command"].as_str().unwrap_or_default().trim();
-                let args = item["args"].as_str().unwrap_or_default().trim();
-                let icon = item["icon"].as_str().unwrap_or_default().trim();
-
-                if name.is_empty() && command.is_empty() {
-                    continue;
-                }
-                if name.is_empty() {
-                    return post_dialog_error(&format!("第 {} 个智能体缺少名称。", index + 1));
-                }
-                if command.is_empty() {
-                    return post_dialog_error(&format!("智能体「{name}」缺少命令。"));
-                }
-                if !icon.is_empty() && !is_valid_icon_value(icon) {
-                    return post_dialog_error(&format!(
-                        "智能体「{name}」的图标必须是相对 .svg 路径或上传的 PNG 图标。"
-                    ));
-                }
-                if agents.iter().any(|agent| agent.name == name) {
-                    return post_dialog_error(&format!("智能体名称「{name}」重复了。"));
-                }
-                let existing = item["id"].as_str().unwrap_or_default().trim();
-                let id = if existing.is_empty() {
-                    new_id()
-                } else {
-                    existing.to_owned()
+    /// 配置对话框：两个标签页（智能体 / 快捷指令）共用一次保存。
+    fn dialog_message(&mut self, text: &str, ctx: &Invocation) -> Result<(), Error> {
+        let Ok(message) = serde_json::from_str::<Value>(text) else {
+            return Ok(());
+        };
+        match message["op"].as_str().unwrap_or_default() {
+            "load" => post_dialog_state(""),
+            "save" => {
+                let Some(list) = message["agents"].as_array() else {
+                    return post_dialog_state("");
                 };
-                agents.push(Agent {
-                    id,
-                    name: name.to_owned(),
-                    command: command.to_owned(),
-                    args: args.to_owned(),
-                    icon: icon.to_owned(),
-                });
+                let mut agents: Vec<Agent> = Vec::new();
+                for (index, item) in list.iter().enumerate() {
+                    let name = item["name"].as_str().unwrap_or_default().trim();
+                    let command = item["command"].as_str().unwrap_or_default().trim();
+                    let args = item["args"].as_str().unwrap_or_default().trim();
+                    let icon = item["icon"].as_str().unwrap_or_default().trim();
+
+                    if name.is_empty() && command.is_empty() {
+                        continue;
+                    }
+                    if name.is_empty() {
+                        return post_dialog_error(&format!("第 {} 个智能体缺少名称。", index + 1));
+                    }
+                    if command.is_empty() {
+                        return post_dialog_error(&format!("智能体「{name}」缺少命令。"));
+                    }
+                    if !icon.is_empty() && !is_valid_icon_value(icon) {
+                        return post_dialog_error(&format!(
+                            "智能体「{name}」的图标必须是相对 .svg 路径或上传的 PNG 图标。"
+                        ));
+                    }
+                    if agents.iter().any(|agent| agent.name == name) {
+                        return post_dialog_error(&format!("智能体名称「{name}」重复了。"));
+                    }
+                    let existing = item["id"].as_str().unwrap_or_default().trim();
+                    let id = if existing.is_empty() {
+                        new_id()
+                    } else {
+                        existing.to_owned()
+                    };
+                    agents.push(Agent {
+                        id,
+                        name: name.to_owned(),
+                        command: command.to_owned(),
+                        args: args.to_owned(),
+                        icon: icon.to_owned(),
+                    });
+                }
+                // 快捷指令是后加的：老页面只提交 agents 时保留原来的快捷指令配置。
+                let mut quick_changed = false;
+                if let Some(list) = message.get("quick").and_then(Value::as_array) {
+                    let quick = match parse_quick_commands(list) {
+                        Ok(quick) => quick,
+                        Err(error) => return post_dialog_error(&error),
+                    };
+                    save_quick_commands(&quick)?;
+                    quick_changed = true;
+                }
+                save_agents(&agents)?;
+                if quick_changed {
+                    // 已经打开的终端页面立即换成新的快捷指令。
+                    push_quick_commands(ctx);
+                }
+                post_dialog_state("已保存")?;
+                // 面板上的智能体数量跟着变。
+                host::refresh_view(VIEW);
+                Ok(())
             }
-            save_agents(&agents)?;
-            post_dialog_state("已保存")?;
-            // 面板上的智能体数量跟着变。
-            host::refresh_view(VIEW);
-            Ok(())
+            _ => Ok(()),
         }
-        _ => Ok(()),
     }
 }
 
@@ -739,6 +811,8 @@ fn open_agent_terminal(
         args: args.to_vec(),
         title: title.to_owned(),
         shells: shells().iter().map(|s| (*s).to_owned()).collect(),
+        quick: enabled_quick_commands(),
+        quick_position: load_quick_position(),
     })
     .map_err(|error| Error::Invalid(error.to_string()))?;
     let icon = icon.trim();
@@ -849,7 +923,7 @@ fn push_picker_agents(agents: &[Agent]) -> Result<(), Error> {
     host::post_view_message(PICKER, &json!({ "op": "state", "agents": agents }).to_string())
 }
 
-/// 配置对话框的状态回执。
+/// 配置对话框的状态回执：两个标签页的数据一起回。
 fn post_dialog_state(status: &str) -> Result<(), Error> {
     let agents: Vec<Value> = load_agents()
         .iter()
@@ -863,9 +937,20 @@ fn post_dialog_state(status: &str) -> Result<(), Error> {
             })
         })
         .collect();
+    let quick: Vec<Value> = load_quick_commands()
+        .iter()
+        .map(|command| {
+            json!({
+                "id": command.id,
+                "name": command.name,
+                "content": command.content,
+                "enabled": command.enabled,
+            })
+        })
+        .collect();
     host::post_view_message(
         DIALOG,
-        &json!({ "op": "state", "status": status, "agents": agents }).to_string(),
+        &json!({ "op": "state", "status": status, "agents": agents, "quick": quick }).to_string(),
     )
 }
 
@@ -902,6 +987,122 @@ fn load_agents() -> Vec<Agent> {
 fn save_agents(agents: &[Agent]) -> Result<(), Error> {
     let raw = serde_json::to_string(agents).map_err(|error| Error::Invalid(error.to_string()))?;
     host::storage::set(AGENTS_KEY, &raw)
+}
+
+fn load_quick_commands() -> Vec<QuickCommand> {
+    host::storage::get(QUICK_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Vec<QuickCommand>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_quick_commands(commands: &[QuickCommand]) -> Result<(), Error> {
+    let raw = serde_json::to_string(commands).map_err(|error| Error::Invalid(error.to_string()))?;
+    host::storage::set(QUICK_KEY, &raw)
+}
+
+fn load_quick_position() -> Option<QuickPosition> {
+    host::storage::get(QUICK_POSITION_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<QuickPosition>(&raw).ok())
+}
+
+fn save_quick_position(position: QuickPosition) -> Result<(), Error> {
+    let raw =
+        serde_json::to_string(&position).map_err(|error| Error::Invalid(error.to_string()))?;
+    host::storage::set(QUICK_POSITION_KEY, &raw)
+}
+
+/// 终端页面只展示启用中的快捷指令。
+fn enabled_quick_commands() -> Vec<QuickCommand> {
+    load_quick_commands()
+        .into_iter()
+        .filter(|command| command.enabled)
+        .collect()
+}
+
+/// 推给终端页面的快捷指令消息（只含启用中的）。
+fn quick_commands_message() -> String {
+    let commands: Vec<Value> = enabled_quick_commands()
+        .iter()
+        .map(|command| {
+            json!({
+                "id": command.id,
+                "name": command.name,
+                "content": command.content,
+            })
+        })
+        .collect();
+    json!({ "op": "quick-commands", "commands": commands }).to_string()
+}
+
+/// 把最新的快捷指令推给所有打开着的终端页面。
+fn push_quick_commands(ctx: &Invocation) {
+    let payload = quick_commands_message();
+    for session in load_sessions(ctx) {
+        let _ = host::post_tab_message(WEB_TAB_ID, &session.key, &payload);
+    }
+}
+
+/// 校验并规范化对话框提交的快捷指令；名称和内容都空的条目直接丢掉。
+fn parse_quick_commands(list: &[Value]) -> Result<Vec<QuickCommand>, String> {
+    let mut commands: Vec<QuickCommand> = Vec::new();
+    for (index, item) in list.iter().enumerate() {
+        let name = item["name"].as_str().unwrap_or_default().trim();
+        let content = item["content"].as_str().unwrap_or_default().trim();
+        if name.is_empty() && content.is_empty() {
+            continue;
+        }
+        if name.is_empty() {
+            return Err(format!("第 {} 条快捷指令缺少名称。", index + 1));
+        }
+        if content.is_empty() {
+            return Err(format!("快捷指令「{name}」缺少指令内容。"));
+        }
+        if commands.iter().any(|command| command.name == name) {
+            return Err(format!("快捷指令名称「{name}」重复了。"));
+        }
+        let existing = item["id"].as_str().unwrap_or_default().trim();
+        let id = if existing.is_empty() {
+            new_id()
+        } else {
+            existing.to_owned()
+        };
+        commands.push(QuickCommand {
+            id,
+            name: name.to_owned(),
+            content: content.to_owned(),
+            enabled: item["enabled"].as_bool().unwrap_or(true),
+        });
+    }
+    Ok(commands)
+}
+
+/// 终端页面拖动排序：按页面给出的顺序保存，未知 id 忽略，未出现的保持原顺序追加在后。
+fn reorder_quick_commands(ids: &[String]) -> Result<(), Error> {
+    let mut commands = load_quick_commands();
+    let mut ordered: Vec<QuickCommand> = Vec::with_capacity(commands.len());
+    for id in ids {
+        if let Some(index) = commands.iter().position(|command| &command.id == id) {
+            ordered.push(commands.remove(index));
+        }
+    }
+    ordered.append(&mut commands);
+    save_quick_commands(&ordered)
+}
+
+/// 从 JSON 数组里取出字符串列表（快捷指令拖动后的 id 顺序）。
+fn string_list(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn load_sessions(ctx: &Invocation) -> Vec<Session> {
@@ -1506,6 +1707,54 @@ mod tests {
         assert!(!is_session_id("has space"));
         assert!(!is_session_id("has/slash"));
     }
+
+    #[test]
+    fn quick_commands_are_trimmed_and_validated() {
+        let list: Vec<Value> = serde_json::from_str(
+            r#"[
+                {"name":" 提交 ","content":" git commit -m 'fix' ","enabled":true},
+                {"name":"","content":"   "},
+                {"name":"停用","content":"ls","enabled":false}
+            ]"#,
+        )
+        .unwrap();
+        let commands = parse_quick_commands(&list).unwrap();
+        // 全空的条目直接丢掉，其余去掉首尾空白。
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0].name, "提交");
+        assert_eq!(commands[0].content, "git commit -m 'fix'");
+        assert!(commands[0].enabled);
+        assert!(!commands[0].id.is_empty());
+        assert!(!commands[1].enabled);
+
+        let missing_name: Vec<Value> =
+            serde_json::from_str(r#"[{"name":"","content":"ls"}]"#).unwrap();
+        assert!(parse_quick_commands(&missing_name).is_err());
+        let missing_content: Vec<Value> =
+            serde_json::from_str(r#"[{"name":"a","content":"  "}]"#).unwrap();
+        assert!(parse_quick_commands(&missing_content).is_err());
+        let duplicate: Vec<Value> = serde_json::from_str(
+            r#"[{"name":"a","content":"1"},{"name":"a","content":"2"}]"#,
+        )
+        .unwrap();
+        assert!(parse_quick_commands(&duplicate).is_err());
+    }
+
+    #[test]
+    fn quick_commands_default_to_enabled() {
+        // 老配置里没有 enabled 字段时按启用处理。
+        let command: QuickCommand =
+            serde_json::from_str(r#"{"id":"q1","name":"a","content":"ls"}"#).unwrap();
+        assert!(command.enabled);
+        assert!(default_enabled());
+    }
+
+    #[test]
+    fn quick_ids_are_read_from_json_lists() {
+        let value: Value = serde_json::from_str(r#"["q1","q2",3]"#).unwrap();
+        assert_eq!(string_list(&value), vec!["q1".to_owned(), "q2".to_owned()]);
+        assert!(string_list(&Value::Null).is_empty());
+    }
 }
 
 /// 端到端的宿主交互：用 SDK 的模拟宿主跑真实的命令、终端与会话状态。
@@ -1793,6 +2042,206 @@ mod host_tests {
         assert_eq!(saved[0].name, "Codex");
         assert_eq!(saved[0].icon, "icons/codex.svg");
         assert!(mock.refreshed_views().contains(&VIEW.to_owned()));
+    }
+
+    const QUICK_COMMANDS: &str = r#"[
+        {"id":"q1","name":"提交","content":"git commit -m fix","enabled":true},
+        {"id":"q2","name":"停用","content":"ls -la","enabled":false}
+    ]"#;
+
+    #[test]
+    fn the_dialog_saves_quick_commands_next_to_agents() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel
+            .handle(
+                DIALOG,
+                ViewEvent::Message(
+                    json!({
+                        "op": "save",
+                        "agents": [
+                            { "id": "a1", "name": "Claude Code", "command": "claude", "args": "", "icon": "" }
+                        ],
+                        "quick": [
+                            { "id": "", "name": " 提交 ", "content": "git commit -m fix", "enabled": true }
+                        ]
+                    })
+                    .to_string(),
+                ),
+                &ctx,
+            )
+            .unwrap();
+        let quick: Vec<QuickCommand> = serde_json::from_str(&mock.storage()[QUICK_KEY]).unwrap();
+        assert_eq!(quick.len(), 1);
+        assert_eq!(quick[0].name, "提交");
+        assert_eq!(quick[0].content, "git commit -m fix");
+        assert!(quick[0].enabled);
+        assert!(mock.refreshed_views().contains(&VIEW.to_owned()));
+    }
+
+    #[test]
+    fn the_dialog_keeps_quick_commands_when_only_agents_are_saved() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        host::storage::set(QUICK_KEY, QUICK_COMMANDS).unwrap();
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel
+            .handle(
+                DIALOG,
+                ViewEvent::Message(
+                    json!({ "op": "save", "agents": [
+                        { "id": "", "name": "Codex", "command": "codex", "args": "", "icon": "" }
+                    ]})
+                    .to_string(),
+                ),
+                &ctx,
+            )
+            .unwrap();
+        let quick: Vec<QuickCommand> = serde_json::from_str(&mock.storage()[QUICK_KEY]).unwrap();
+        assert_eq!(quick.len(), 2);
+        assert_eq!(quick[0].id, "q1");
+    }
+
+    #[test]
+    fn the_terminal_tab_only_carries_enabled_quick_commands() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        config(&mock);
+        host::storage::set(QUICK_KEY, QUICK_COMMANDS).unwrap();
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel
+            .handle(
+                PICKER,
+                ViewEvent::Message(json!({ "op": "select", "id": "a1" }).to_string()),
+                &ctx,
+            )
+            .unwrap();
+        let session = stored_sessions(&mock)[0].clone();
+        let tab = mock
+            .web_tabs()
+            .get(&(WEB_TAB_ID.to_owned(), session.key.clone()))
+            .cloned()
+            .unwrap();
+        let params: TerminalTabParams =
+            serde_json::from_str(tab.params.as_deref().unwrap()).unwrap();
+        // 停用的指令不会发到终端页面。
+        assert_eq!(params.quick.len(), 1);
+        assert_eq!(params.quick[0].id, "q1");
+    }
+
+    #[test]
+    fn the_terminal_can_reload_and_reorder_quick_commands() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        config(&mock);
+        host::storage::set(QUICK_KEY, QUICK_COMMANDS).unwrap();
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel
+            .handle(
+                PICKER,
+                ViewEvent::Message(json!({ "op": "select", "id": "a1" }).to_string()),
+                &ctx,
+            )
+            .unwrap();
+        let session = stored_sessions(&mock)[0].clone();
+
+        // 页面打开时拉一次：只推启用中的指令，并且带内容。
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_message(
+                    session.key.clone(),
+                    json!({ "op": "quick-load" }).to_string(),
+                ),
+                &ctx,
+            )
+            .unwrap();
+        assert!(mock.tab_messages().iter().any(|(tab, key, text)| {
+            tab == WEB_TAB_ID
+                && key == &session.key
+                && text.contains("quick-commands")
+                && text.contains("git commit -m fix")
+                && !text.contains("ls -la")
+        }));
+
+        // 拖动排序：按页面给的顺序保存（停用的那条也在配置里保留）。
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_message(
+                    session.key.clone(),
+                    json!({ "op": "quick-reorder", "ids": ["q2", "q1"] }).to_string(),
+                ),
+                &ctx,
+            )
+            .unwrap();
+        let saved: Vec<QuickCommand> = serde_json::from_str(&mock.storage()[QUICK_KEY]).unwrap();
+        assert_eq!(
+            saved.iter().map(|command| command.id.as_str()).collect::<Vec<_>>(),
+            vec!["q2", "q1"]
+        );
+    }
+
+    #[test]
+    fn the_terminal_remembers_where_the_quick_panel_was_dragged() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        config(&mock);
+        host::storage::set(QUICK_KEY, QUICK_COMMANDS).unwrap();
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel
+            .handle(
+                PICKER,
+                ViewEvent::Message(json!({ "op": "select", "id": "a1" }).to_string()),
+                &ctx,
+            )
+            .unwrap();
+        let session = stored_sessions(&mock)[0].clone();
+
+        // 还没拖过：终端页面用默认的右下角。
+        let tab = mock
+            .web_tabs()
+            .get(&(WEB_TAB_ID.to_owned(), session.key.clone()))
+            .cloned()
+            .unwrap();
+        let params: TerminalTabParams =
+            serde_json::from_str(tab.params.as_deref().unwrap()).unwrap();
+        assert!(params.quick_position.is_none());
+
+        // 拖动浮层后记住位置。
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_message(
+                    session.key.clone(),
+                    json!({ "op": "quick-position", "left": 120.5, "top": 90.25 }).to_string(),
+                ),
+                &ctx,
+            )
+            .unwrap();
+        let saved = load_quick_position().expect("position");
+        assert_eq!(saved.left, 120.5);
+        assert_eq!(saved.top, 90.25);
+
+        // 再开一个终端，位置跟着带过去。
+        panel
+            .handle(
+                PICKER,
+                ViewEvent::Message(json!({ "op": "select", "id": "a1" }).to_string()),
+                &ctx,
+            )
+            .unwrap();
+        let sessions = stored_sessions(&mock);
+        let newest = sessions.last().unwrap().clone();
+        let tab = mock
+            .web_tabs()
+            .get(&(WEB_TAB_ID.to_owned(), newest.key))
+            .cloned()
+            .unwrap();
+        let params: TerminalTabParams =
+            serde_json::from_str(tab.params.as_deref().unwrap()).unwrap();
+        assert_eq!(params.quick_position.unwrap().left, 120.5);
     }
 
     fn activate(id: &str) -> String {

@@ -10,38 +10,192 @@
   * { box-sizing: border-box; }
   html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
   body { color: var(--openidea-fg, #d7dae0); background: var(--openidea-bg, #1e1e1e); font-family: var(--openidea-font-ui, sans-serif); }
-  .terminal-page { display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0; }
-  .toolbar { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 10px; color: var(--openidea-fg-muted, #9da3ad); border-bottom: 1px solid var(--openidea-border, rgba(255,255,255,.1)); font-size: 12px; }
-  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--openidea-success, #42c776); }
-  .dot.error { background: var(--openidea-danger, #ef6262); }
-  .status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .tab-title {
-    flex: 0 1 auto; min-width: 40px; max-width: 40%;
-    overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
-    padding: 3px 8px;
-    border-radius: 4px;
-    color: var(--openidea-fg, #d7dae0);
-    font-size: 12px; font-weight: 600;
-    cursor: text;
-  }
-  .tab-title:hover { background: var(--openidea-bg-hover, rgba(255, 255, 255, .08)); }
-  .tab-title input {
-    width: 160px; height: 20px; padding: 0 4px; margin: 0;
-    font: inherit; color: inherit;
-    background: var(--openidea-bg-input, rgba(255, 255, 255, .06));
-    border: 1px solid var(--openidea-focus-ring, var(--openidea-accent, #4c8dff));
-    border-radius: 4px; outline: none;
-  }
+  .terminal-page { position: relative; display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0; }
+  /* 终端占满整个 Web Tab：顶部不再有标题/状态栏。 */
   #terminal { flex: 1 1 auto; min-height: 0; }
   /* padding 放在 .xterm 上：FitAddon 会从元素自身 padding 计算可用高度，
      放在 #terminal 上会被算漏（多算一行，底部被截）；底部略多留一点空间。 */
   .xterm { height: 100%; padding: 8px 10px 16px; }
   .xterm-viewport { overflow-y: auto !important; }
+
+  /* 快捷指令浮层：深色玻璃拟态。
+     层次 = 半透明底色 + 自上而下的高光渐变 + 背景模糊 + 高光内描边 + 多层投影。
+     一行最多展示 3 条，多出来的靠横向滚动查看。 */
+  .quick {
+    position: absolute; right: 14px; bottom: 14px; z-index: 5;
+    display: flex; align-items: center; gap: 6px;
+    max-width: min(70%, 520px);
+    padding: 6px 8px 4px 6px;
+    overflow: hidden;
+    border-radius: 14px;
+    background:
+      linear-gradient(180deg, rgba(255, 255, 255, .07), rgba(255, 255, 255, .015) 46%, rgba(0, 0, 0, .12)),
+      var(--openidea-bg-elevated, rgba(24, 26, 30, .82));
+    border: 1px solid rgba(255, 255, 255, .10);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, .09),
+      inset 0 0 0 1px rgba(0, 0, 0, .22),
+      0 10px 26px -8px rgba(0, 0, 0, .65),
+      0 2px 6px rgba(0, 0, 0, .35);
+    backdrop-filter: blur(20px) saturate(180%);
+    -webkit-backdrop-filter: blur(20px) saturate(180%);
+    transition: border-color .16s ease, box-shadow .16s ease;
+  }
+  .quick[hidden] { display: none; }
+  /* 悬停：描边和投影一起提亮，玻璃“被照亮”一点 */
+  .quick:hover {
+    border-color: rgba(255, 255, 255, .17);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, .12),
+      inset 0 0 0 1px rgba(0, 0, 0, .22),
+      0 14px 32px -10px rgba(0, 0, 0, .7),
+      0 2px 6px rgba(0, 0, 0, .4);
+  }
+  /* 拖动中：抬起来的效果，投影加深加远 */
+  .quick.moving {
+    border-color: rgba(76, 141, 255, .38);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, .14),
+      inset 0 0 0 1px rgba(0, 0, 0, .22),
+      0 20px 44px -12px rgba(0, 0, 0, .78),
+      0 3px 10px rgba(0, 0, 0, .45);
+  }
+  /* 胶囊滚动区：手柄固定在左侧，只有胶囊横向滚动 */
+  .chips {
+    display: flex; flex-wrap: nowrap; align-items: center; gap: 6px;
+    min-width: 0; padding-bottom: 2px;
+    overflow-x: auto; overflow-y: hidden;
+  }
+  /* 滚动条：只留一条发丝，不抢胶囊的视觉重量 */
+  .chips::-webkit-scrollbar { height: 2px; }
+  .chips::-webkit-scrollbar-track { background: transparent; }
+  .chips::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .16); border-radius: 999px; }
+  .chips::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, .3); }
+
+  /* 拖动手柄：拖它移动整条浮层，拖胶囊则是调整顺序。 */
+  .grip {
+    position: relative;
+    flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center;
+    width: 18px; height: 18px; padding: 0;
+    border: 0; border-radius: 6px;
+    color: rgba(255, 255, 255, .34);
+    background: transparent;
+    cursor: grab; touch-action: none; user-select: none;
+    transition: color .16s ease, background .16s ease, transform .16s ease;
+  }
+  /* 手柄与胶囊之间的发丝分隔线，两端渐隐 */
+  .grip::after {
+    content: "";
+    position: absolute; right: -3px; top: 3px; bottom: 3px; width: 1px;
+    background: linear-gradient(180deg, transparent, rgba(255, 255, 255, .14), transparent);
+  }
+  .grip:hover { color: rgba(255, 255, 255, .74); background: rgba(255, 255, 255, .08); }
+  .grip:active { cursor: grabbing; transform: scale(.94); }
+  .grip:focus-visible { outline: none; box-shadow: 0 0 0 2px rgba(76, 141, 255, .45); }
+
+  /* 提示气泡：替代系统原生 title。原生 tooltip 是浅色大框，命令一长就糊满屏幕，
+     这里改成和浮层同语言的深色玻璃，限宽限高、底部渐隐，不挡鼠标。 */
+  .tip {
+    position: fixed; z-index: 20;
+    max-width: min(420px, calc(100vw - 32px));
+    max-height: min(300px, 38vh);
+    padding: 10px 12px;
+    overflow: hidden;
+    border-radius: 12px;
+    background:
+      linear-gradient(180deg, rgba(255, 255, 255, .055), rgba(0, 0, 0, .16)),
+      var(--openidea-bg-elevated, rgba(22, 24, 28, .94));
+    border: 1px solid rgba(255, 255, 255, .12);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, .08),
+      0 16px 40px -12px rgba(0, 0, 0, .8),
+      0 2px 8px rgba(0, 0, 0, .45);
+    backdrop-filter: blur(16px) saturate(160%);
+    -webkit-backdrop-filter: blur(16px) saturate(160%);
+    color: var(--openidea-fg, #d7dae0);
+    font-family: var(--openidea-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 11.5px; line-height: 1.6;
+    white-space: pre-wrap; word-break: break-word;
+    /* 内容超长时底部渐隐，暗示还有更多 */
+    -webkit-mask-image: linear-gradient(180deg, #000 78%, transparent);
+    mask-image: linear-gradient(180deg, #000 78%, transparent);
+    pointer-events: none;
+    opacity: 0; transform: translateY(4px);
+    transition: opacity .12s ease, transform .12s ease;
+  }
+  .tip[hidden] { display: none; }
+  .tip.show { opacity: 1; transform: translateY(0); }
+  /* 命令名：用界面字体，和下面的等宽命令内容区分开 */
+  .tip-title {
+    margin-bottom: 6px; padding-bottom: 5px;
+    border-bottom: 1px solid rgba(255, 255, 255, .08);
+    font-family: var(--openidea-font-ui, sans-serif);
+    font-size: 12px; font-weight: 600; letter-spacing: .01em;
+    color: #fff;
+  }
+  .tip-body { white-space: pre-wrap; }
+  /* 短提示（如“拖动移动位置”）用界面字体，不需要等宽 */
+  .tip.hint {
+    font-family: var(--openidea-font-ui, sans-serif);
+    font-size: 12px; line-height: 1.4;
+    -webkit-mask-image: none; mask-image: none;
+  }
+
+  /* 胶囊：玻璃高光 + 发丝描边 + 极轻投影，悬停微微上浮 */
+  .chip {
+    flex: 0 0 auto; display: inline-flex; align-items: center;
+    max-width: 220px; height: 24px; padding: 0 10px;
+    font-family: inherit; font-size: 12px; font-weight: 500; letter-spacing: .01em;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    color: var(--openidea-fg-strong, #e6eaf2);
+    background: linear-gradient(180deg, rgba(255, 255, 255, .09), rgba(255, 255, 255, .04));
+    border: 1px solid rgba(255, 255, 255, .12);
+    border-radius: 999px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, .1), 0 1px 2px rgba(0, 0, 0, .28);
+    cursor: pointer; user-select: none;
+    transition:
+      transform .16s cubic-bezier(.2, .8, .2, 1),
+      background .16s ease, border-color .16s ease,
+      box-shadow .16s ease, color .16s ease, opacity .16s ease;
+  }
+  .chip:hover {
+    color: #fff;
+    background: linear-gradient(180deg, rgba(255, 255, 255, .16), rgba(255, 255, 255, .08));
+    border-color: rgba(255, 255, 255, .22);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, .18),
+      0 4px 12px -2px rgba(0, 0, 0, .5),
+      0 0 0 1px rgba(120, 170, 255, .10);
+    transform: translateY(-1px);
+  }
+  /* 按下：轻微下沉，模拟被按实 */
+  .chip:active {
+    transform: translateY(0) scale(.97);
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, .35);
+  }
+  .chip:focus-visible {
+    outline: none;
+    border-color: var(--openidea-accent, #4c8dff);
+    box-shadow: 0 0 0 2px rgba(76, 141, 255, .35), inset 0 1px 0 rgba(255, 255, 255, .12);
+  }
+  .chip.dragging { opacity: .45; transform: scale(.97); }
+  /* 拖动落点：强调色描边 + 外发光 */
+  .chip.drop-target {
+    border-color: var(--openidea-accent, #4c8dff);
+    box-shadow: 0 0 0 1px rgba(76, 141, 255, .5), 0 0 12px -2px rgba(76, 141, 255, .55);
+  }
+
+  /* 尊重系统的“减少动态效果”设置 */
+  @media (prefers-reduced-motion: reduce) {
+    .quick, .grip, .chip { transition: none; }
+    .chip:hover, .chip:active, .chip.dragging, .grip:active { transform: none; }
+  }
 </style>
 </head>
 <body>
 <div class="terminal-page">
-  <div class="toolbar"><span id="title" class="tab-title" title="双击修改标题">新会话</span><span id="dot" class="dot"></span><span id="status" class="status">正在启动终端…</span></div>
+  <div class="quick" id="quick" hidden></div>
+  <div class="tip" id="tip" hidden></div>
   <div id="terminal"></div>
 </div>
 <script src="./xterm.js"></script>
@@ -49,62 +203,26 @@
 <script>
 (() => {
   const state = { params: null, terminal: null, fit: null, sid: "main", shellIndex: -1, fallback: false, ended: false, title: "" };
-  const statusEl = document.getElementById("status");
-  const dotEl = document.getElementById("dot");
-  const titleEl = document.getElementById("title");
-  const setStatus = (text, error = false) => { statusEl.textContent = text; dotEl.classList.toggle("error", error); };
+  const quickEl = document.getElementById("quick");
+  const tipEl = document.getElementById("tip");
+  // Ctrl-A 到行首 + Ctrl-K 删到行尾：先清掉输入框里已有的文字，再输入并回车执行。
+  // 这两个都是 readline / Claude Code 的默认绑定，两条路径都成立。
+  const CLEAR_LINE = "\u0001\u000b";
+  let quickCommands = [];
+  // 浮层被拖到的位置；null 表示用默认的右下角。
+  let quickPosition = null;
+  // 顶部状态栏已去掉：启动中/已退出由侧边栏的会话状态体现，只有真正的错误才写进终端。
+  const setStatus = (text, error = false) => {
+    if (!error || !state.terminal) return;
+    state.terminal.writeln("\r\n[智能体终端错误] " + text);
+  };
   const post = (message) => window.openidea.postMessage(JSON.stringify(message));
-  let renaming = false;
+  // 标题只用于标签页标题；改名在侧边栏双击会话标题完成。
   const setTitle = (text) => {
     const value = String(text || "").trim() || "新会话";
     state.title = value;
-    titleEl.textContent = value;
     document.title = value;
   };
-  const startRename = () => {
-    if (renaming) return;
-    renaming = true;
-    const current = state.title || titleEl.textContent || "";
-    const input = document.createElement("input");
-    input.value = current;
-    input.maxLength = 40;
-    titleEl.textContent = "";
-    titleEl.appendChild(input);
-    input.focus();
-    input.select();
-    let done = false;
-    const finish = (commit) => {
-      if (done) return;
-      done = true;
-      renaming = false;
-      const next = input.value.trim();
-      setTitle(current);
-      if (commit && next && next !== current) {
-        setTitle(next);
-        post({ op: "rename", title: next });
-      }
-    };
-    input.addEventListener("keydown", (event) => {
-      event.stopPropagation();
-      if (event.key === "Enter") { event.preventDefault(); finish(true); }
-      else if (event.key === "Escape") { event.preventDefault(); finish(false); }
-    });
-    input.addEventListener("blur", () => finish(false));
-    input.addEventListener("mousedown", (event) => event.stopPropagation());
-  };
-  // 用 mousedown 时间戳判断双击：沙箱 iframe 里 dblclick 有时不派发。
-  let lastDownAt = 0;
-  titleEl.addEventListener("mousedown", (event) => {
-    if (event.button !== 0) return;
-    const now = Date.now();
-    if (now - lastDownAt < 400) {
-      lastDownAt = 0;
-      event.preventDefault();
-      startRename();
-    } else {
-      lastDownAt = now;
-    }
-  });
   const dimensions = () => {
     state.fit && state.fit.fit();
     const cols = Math.max(2, Math.min(500, state.terminal.cols || 100));
@@ -127,7 +245,6 @@
     state.shellIndex = 0;
     const shell = state.params.shells[state.shellIndex];
     if (!shell) return false;
-    setStatus("通过 shell 启动智能体…");
     spawn(shell, [], "shell");
     post({ op: "pty-input", sessionId: "shell", data: commandLine(state.params.program, state.params.args || []) + "\r" });
     return true;
@@ -135,13 +252,11 @@
   const finish = (code) => {
     if (state.ended) return;
     state.ended = true;
-    setStatus(code == null ? "终端已退出" : "终端已退出（" + code + "）", false);
     post({ op: "session-exit", exitCode: code });
   };
   const stopForPageClose = () => {
     if (state.ended) return;
     state.ended = true;
-    setStatus("终端已停止", false);
     // 宿主在 Web Tab 卸载/关闭时会自动杀掉该 frame 的 PTY，无需手动 pty-kill。
     // 这里只补发一次 session-exit，作为 tab-closed 事件未送达时的兜底，
     // 让会话列表能立即从“运行中”切到“已停止”。
@@ -155,7 +270,11 @@
       return;
     }
     if (message && message.op === "title" && typeof message.title === "string") {
-      if (!renaming) setTitle(message.title);
+      setTitle(message.title);
+      return;
+    }
+    if (message && message.op === "quick-commands") {
+      renderQuick(message.commands);
       return;
     }
     if (!message || typeof message.op !== "string") return;
@@ -171,14 +290,12 @@
         state.shellIndex += 1;
         const shell = state.params.shells[state.shellIndex];
         if (shell) {
-          setStatus("尝试 shell " + shell + "…");
           spawn(shell, [], "shell");
           post({ op: "pty-input", sessionId: "shell", data: commandLine(state.params.program, state.params.args || []) + "\r" });
           return;
         }
       }
       setStatus(error, true);
-      state.terminal.writeln("\r\n[智能体终端错误] " + error);
       finish(null);
     }
   };
@@ -188,9 +305,250 @@
     const { cols, rows } = dimensions();
     post({ op: "pty-resize", sessionId: state.sid, cols, rows });
   };
+  // 点一下快捷指令：覆盖终端里已有的输入，然后立即回车执行。
+  const runQuick = (command) => {
+    const content = String((command && command.content) || "").trim();
+    if (!content) return;
+    if (state.ended) {
+      setStatus("终端已停止，重新打开会话后再试。", true);
+      return;
+    }
+    post({ op: "pty-input", sessionId: state.sid, data: CLEAR_LINE + content + "\r" });
+    state.terminal && state.terminal.focus();
+  };
+
+  // 自绘提示气泡：按锚点定位，优先浮在锚点上方，放不下就翻到下方，并夹在可视区内。
+  let tipTimer = 0;
+  const hideTip = () => {
+    window.clearTimeout(tipTimer);
+    tipEl.classList.remove("show");
+    tipEl.hidden = true;
+  };
+  const showTip = (title, text, anchor, hint) => {
+    const head = String(title || "").trim();
+    const body = String(text || "").trim();
+    if (!body && !head) return;
+    window.clearTimeout(tipTimer);
+    // 名称和内容相同时不重复显示标题。
+    const showHead = head && head !== body;
+    tipEl.textContent = "";
+    if (showHead) {
+      const headEl = document.createElement("div");
+      headEl.className = "tip-title";
+      headEl.textContent = head;
+      tipEl.appendChild(headEl);
+    }
+    const bodyEl = document.createElement("div");
+    bodyEl.className = "tip-body";
+    bodyEl.textContent = body || head;
+    tipEl.appendChild(bodyEl);
+    tipEl.classList.toggle("hint", !!hint);
+    tipEl.hidden = false;
+    const rect = tipEl.getBoundingClientRect();
+    const margin = 8;
+    // 右边缘和锚点对齐，浮层滚动时不会左右跳动。
+    let left = Math.min(anchor.right - rect.width, window.innerWidth - rect.width - margin);
+    left = Math.max(margin, left);
+    let top = anchor.top - rect.height - margin;
+    if (top < margin) top = Math.min(anchor.bottom + margin, window.innerHeight - rect.height - margin);
+    tipEl.style.left = Math.round(left) + "px";
+    tipEl.style.top = Math.round(Math.max(margin, top)) + "px";
+    tipEl.classList.add("show");
+  };
+  // 悬停 220ms 才出现，快速划过胶囊不会闪。
+  const scheduleTip = (title, text, anchor, hint) => {
+    window.clearTimeout(tipTimer);
+    tipTimer = window.setTimeout(() => showTip(title, text, anchor, hint), 220);
+  };
+
+  // 把浮层放到相对终端页面左上角的 (left, top)，越界时夹回可见区域。
+  const placeQuick = (left, top) => {
+    const host = quickEl.parentElement;
+    const maxLeft = Math.max(0, host.clientWidth - quickEl.offsetWidth);
+    const maxTop = Math.max(0, host.clientHeight - quickEl.offsetHeight);
+    const nextLeft = Math.max(0, Math.min(Number(left) || 0, maxLeft));
+    const nextTop = Math.max(0, Math.min(Number(top) || 0, maxTop));
+    quickEl.style.left = nextLeft + "px";
+    quickEl.style.top = nextTop + "px";
+    quickEl.style.right = "auto";
+    quickEl.style.bottom = "auto";
+    return { left: nextLeft, top: nextTop };
+  };
+
+  // 拖动手柄：移动整条浮层，松手后记住位置。
+  const quickGrip = () => {
+    const grip = document.createElement("span");
+    grip.className = "grip";
+    grip.setAttribute("role", "button");
+    grip.setAttribute("aria-label", "拖动移动快捷指令的位置");
+    grip.addEventListener("mouseenter", () => scheduleTip("", "拖动移动位置", grip.getBoundingClientRect(), true));
+    grip.addEventListener("mouseleave", hideTip);
+    grip.addEventListener("mousedown", hideTip);
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 12 12");
+    svg.setAttribute("width", "12");
+    svg.setAttribute("height", "12");
+    svg.setAttribute("fill", "currentColor");
+    svg.setAttribute("aria-hidden", "true");
+    [[3, 2.5], [9, 2.5], [3, 6], [9, 6], [3, 9.5], [9, 9.5]].forEach(([cx, cy]) => {
+      const dot = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+      dot.setAttribute("cx", String(cx));
+      dot.setAttribute("cy", String(cy));
+      dot.setAttribute("r", "1.1");
+      svg.appendChild(dot);
+    });
+    grip.appendChild(svg);
+    grip.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      const host = quickEl.parentElement.getBoundingClientRect();
+      const rect = quickEl.getBoundingClientRect();
+      const offsetX = event.clientX - rect.left;
+      const offsetY = event.clientY - rect.top;
+      quickEl.classList.add("moving");
+      let placed = null;
+      // 监听挂在 window 上：鼠标移出手柄（或沙箱里指针捕获不生效）也能继续拖。
+      const move = (moveEvent) => {
+        placed = placeQuick(
+          moveEvent.clientX - host.left - offsetX,
+          moveEvent.clientY - host.top - offsetY
+        );
+      };
+      const finish = () => {
+        window.removeEventListener("pointermove", move, true);
+        window.removeEventListener("pointerup", finish, true);
+        window.removeEventListener("pointercancel", finish, true);
+        quickEl.classList.remove("moving");
+        // 只是点了一下手柄、没有真的移动，就不记位置。
+        if (!placed) return;
+        quickPosition = placed;
+        post({ op: "quick-position", left: placed.left, top: placed.top });
+      };
+      window.addEventListener("pointermove", move, true);
+      window.addEventListener("pointerup", finish, true);
+      window.addEventListener("pointercancel", finish, true);
+    });
+    return grip;
+  };
+
+  // 拖动结束后把新的顺序发给插件保存，插件再广播回来。
+  const persistQuickOrder = () => {
+    const ids = [];
+    quickEl.querySelectorAll(".chip").forEach((node) => {
+      if (node.dataset.id) ids.push(node.dataset.id);
+    });
+    if (ids.length) post({ op: "quick-reorder", ids });
+  };
+
+  const quickChip = (command) => {
+    const chip = document.createElement("div");
+    chip.className = "chip";
+    chip.draggable = true;
+    chip.tabIndex = 0;
+    chip.setAttribute("role", "button");
+    chip.dataset.id = command.id || "";
+    chip.textContent = command.name || command.content || "";
+    // 不设 title：系统 tooltip 是浅色大框，长命令会糊满屏幕，这里用自绘气泡。
+    const content = String(command.content || "").trim();
+    chip.setAttribute("aria-label", content || chip.textContent);
+    const chipName = String(command.name || "").trim();
+    chip.addEventListener("mouseenter", () => scheduleTip(chipName, content, chip.getBoundingClientRect(), false));
+    chip.addEventListener("mouseleave", hideTip);
+    chip.addEventListener("focus", () => showTip(chipName, content, chip.getBoundingClientRect(), false));
+    chip.addEventListener("blur", hideTip);
+    chip.addEventListener("mousedown", hideTip);
+    chip.addEventListener("click", () => runQuick(command));
+    chip.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        runQuick(command);
+      }
+    });
+    chip.addEventListener("dragstart", (event) => {
+      hideTip();
+      chip.classList.add("dragging");
+      try {
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("text/plain", chip.dataset.id || "");
+      } catch (_) { /* 少数环境不给 dataTransfer */ }
+    });
+    chip.addEventListener("dragend", () => {
+      chip.classList.remove("dragging");
+      quickEl.querySelectorAll(".chip").forEach((node) => node.classList.remove("drop-target"));
+      persistQuickOrder();
+    });
+    // 拖到别的胶囊上：按鼠标在胶囊的左/右半边决定插到它前面还是后面。
+    chip.addEventListener("dragover", (event) => {
+      const list = chip.parentElement;
+      const source = list.querySelector(".chip.dragging");
+      if (!source || source === chip) return;
+      event.preventDefault();
+      try { event.dataTransfer.dropEffect = "move"; } catch (_) { /* ignore */ }
+      const rect = chip.getBoundingClientRect();
+      const after = event.clientX > rect.left + rect.width / 2;
+      list.insertBefore(source, after ? chip.nextSibling : chip);
+      chip.classList.add("drop-target");
+    });
+    chip.addEventListener("dragleave", () => chip.classList.remove("drop-target"));
+    return chip;
+  };
+
+  // 一行最多展示 3 条，多出来的靠横向滚动查看：先量出这 3 条（加上手柄和间距）的宽度。
+  const MAX_VISIBLE_CHIPS = 3;
+  const fitQuickWidth = () => {
+    quickEl.style.width = "";
+    const scroller = quickEl.querySelector(".chips");
+    if (!scroller) return;
+    scroller.style.width = "";
+    const chips = scroller.querySelectorAll(".chip");
+    if (chips.length <= MAX_VISIBLE_CHIPS) return;
+    const gap = Number.parseFloat(window.getComputedStyle(scroller).columnGap) || 6;
+    let width = 0;
+    for (let index = 0; index < MAX_VISIBLE_CHIPS; index += 1) {
+      width += chips[index].offsetWidth + (index ? gap : 0);
+    }
+    scroller.style.width = Math.ceil(width) + "px";
+  };
+
+  // 胶囊滚动或窗口尺寸变化时，提示气泡的锚点会失效，直接收起。
+  quickEl.addEventListener("scroll", hideTip, true);
+  window.addEventListener("resize", hideTip);
+  window.addEventListener("blur", hideTip);
+
+  const renderQuick = (commands) => {
+    hideTip();
+    quickCommands = Array.isArray(commands)
+      ? commands.filter((command) => command && String(command.content || "").trim())
+      : [];
+    quickEl.textContent = "";
+    quickEl.hidden = quickCommands.length === 0;
+    quickEl.style.width = "";
+    if (!quickCommands.length) return;
+    // 手柄固定、胶囊放在独立的滚动区里，滚动时手柄不会被滚走。
+    const scroller = document.createElement("div");
+    scroller.className = "chips";
+    quickCommands.forEach((command) => scroller.appendChild(quickChip(command)));
+    quickEl.appendChild(quickGrip());
+    quickEl.appendChild(scroller);
+    fitQuickWidth();
+    // 重新渲染后把浮层放回上次拖到的位置。
+    if (quickPosition) placeQuick(quickPosition.left, quickPosition.top);
+  };
+
+  // 普通鼠标只有纵向滚轮：滚轮在指令条上时改成横向滚动。
+  quickEl.addEventListener("wheel", (event) => {
+    const scroller = quickEl.querySelector(".chips");
+    if (!scroller || scroller.scrollWidth <= scroller.clientWidth) return;
+    if (!event.deltaY) return;
+    event.preventDefault();
+    scroller.scrollLeft += event.deltaY;
+  }, { passive: false });
+
   window.openidea.onMessage(handleHostMessage);
   window.addEventListener("resize", fitAndResize);
   window.addEventListener("pagehide", stopForPageClose);
+  // 切回这个终端标签时重新拉一次快捷指令，配置改过后不用重开会话。
+  window.addEventListener("focus", () => { if (!state.ended) post({ op: "quick-load" }); });
 
   const boot = async () => {
     state.terminal = new Terminal({
@@ -211,8 +569,11 @@
     const tab = await window.openidea.tab.get();
     state.params = JSON.parse(tab && tab.params ? tab.params : "{}");
     setTitle(tab && tab.title ? tab.title : (state.params.title || "新会话"));
+    quickPosition = state.params.quick_position || null;
+    renderQuick(Array.isArray(state.params.quick) ? state.params.quick : []);
+    // 页面参数可能比插件里的配置旧，再向宿主拉一次最新的快捷指令。
+    post({ op: "quick-load" });
     if (!state.params.program) { setStatus("缺少启动命令", true); return; }
-    setStatus("正在启动 " + state.params.program + "…");
     spawn(state.params.program, Array.isArray(state.params.args) ? state.params.args : [], "main");
   };
   boot().catch((error) => { setStatus(String(error), true); });
