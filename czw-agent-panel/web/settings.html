@@ -25,6 +25,14 @@
   .card.invalid { border-color: var(--openidea-danger, #f85149); }
   .row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
   .row:last-child { margin-bottom: 0; }
+  .row .pick {
+    flex: 0 0 auto; height: var(--openidea-h-field, 26px); padding: 0 8px; font: inherit; cursor: pointer;
+    color: var(--openidea-fg, #cdd3dd);
+    background: var(--openidea-bg-button, rgba(255, 255, 255, 0.06));
+    border: 1px solid var(--openidea-border-button, rgba(255, 255, 255, 0.16));
+    border-radius: var(--openidea-radius-control, 6px);
+  }
+  .row .pick:hover { background: var(--openidea-bg-hover, rgba(255, 255, 255, 0.1)); }
   label { flex: 0 0 76px; font-size: 12px; color: var(--openidea-fg-muted, #8b93a1); text-align: right; }
   input {
     flex: 1 1 auto; min-width: 0; height: var(--openidea-h-field, 26px); padding: 0 8px; font: inherit;
@@ -131,13 +139,72 @@
     return { row: row, input: input };
   }
 
+  function iconDisplay(value) {
+    return /^data:image\/png;base64,/.test(value || '') ? '已上传 PNG 图标' : (value || '');
+  }
+
+  function bytesToBase64(data) {
+    var bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    var binary = '';
+    var chunk = 0x8000;
+    for (var offset = 0; offset < bytes.length; offset += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(offset, Math.min(offset + chunk, bytes.length)));
+    }
+    return btoa(binary);
+  }
+
+  function choosePng(icon) {
+    if (typeof HOST.openFile !== 'function') {
+      setStatus('当前 OpenIDEA 版本不支持选择文件。', 'error');
+      return;
+    }
+    setStatus('正在打开 PNG 文件选择器…', '');
+    Promise.resolve(HOST.openFile({
+      filters: [{ name: 'PNG 图标', extensions: ['png'] }]
+    })).then(function (file) {
+      if (!file) {
+        setStatus('', '');
+        return;
+      }
+      if (!/\.png$/i.test(String(file.name || ''))) {
+        setStatus('只能上传 PNG 图标。', 'error');
+        return;
+      }
+      try {
+        var value = 'data:image/png;base64,' + bytesToBase64(file.data);
+        if (value.length > 4 * 1024 * 1024) {
+          setStatus('PNG 图标不能超过约 3 MB。', 'error');
+          return;
+        }
+        icon.input._iconValue = value;
+        icon.input._displayValue = '已上传 PNG 图标';
+        icon.input.value = icon.input._displayValue;
+        icon.input.dispatchEvent(new Event('input', { bubbles: true }));
+        setStatus('已选择 PNG 图标，保存后会显示在会话列表和 Web Tab 标题栏。', 'ok');
+      } catch (error) {
+        setStatus('读取 PNG 图标失败。', 'error');
+      }
+    }).catch(function () {
+      setStatus('打开 PNG 文件选择器失败。', 'error');
+    });
+  }
+
   function card(agent, index) {
     var node = element('div', 'card');
 
     var name = field('名称', agent.name, '例如 Claude Code');
     var command = field('命令', agent.command, '例如 claude、codex、npx', true);
     var args = field('参数', agent.args, '例如 --dangerously-skip-permissions', true);
-    var icon = field('图标（SVG）', agent.icon, '例如 icons/claude.svg', true);
+    var icon = field('图标', iconDisplay(agent.icon), 'SVG 路径或上传 PNG', true);
+    icon.input._iconValue = agent.icon || '';
+    icon.input._displayValue = icon.input.value;
+    var pick = element('button', 'pick', '上传 PNG');
+    pick.type = 'button';
+    pick.title = '从本机选择 PNG 图标';
+    pick.addEventListener('click', function () {
+      choosePng(icon);
+    });
+    icon.row.appendChild(pick);
 
     var remove = element('button', 'drop', '×');
     remove.title = '删除这个智能体';
@@ -161,7 +228,7 @@
         name: name.input.value,
         command: command.input.value,
         args: args.input.value,
-        icon: icon.input.value
+        icon: icon.input._iconValue !== undefined ? icon.input._iconValue : icon.input.value
       };
       var cmd = (command.input.value || '').trim();
       var extra = (args.input.value || '').trim();
@@ -177,6 +244,9 @@
 
     [name.input, command.input, args.input, icon.input].forEach(function (input) {
       input.addEventListener('input', function () {
+        if (input === icon.input && input.value !== input._displayValue) {
+          input._iconValue = input.value;
+        }
         sync();
         setStatus('', '');
       });
@@ -228,7 +298,7 @@
   document.getElementById('add').addEventListener('click', function () {
     agents.push({ id: '', name: '', command: '', args: '', icon: '' });
     render();
-    setStatus('填好名称、命令和 SVG 图标路径后保存。', '');
+    setStatus('填好名称、命令后，可输入 SVG 路径或点击「上传 PNG」。', '');
     var cards = listEl.querySelectorAll('.card');
     var last = cards[cards.length - 1];
     var first = last && last.querySelector('input');

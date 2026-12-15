@@ -622,9 +622,9 @@ fn dialog_message(text: &str) -> Result<(), Error> {
                 if command.is_empty() {
                     return post_dialog_error(&format!("智能体「{name}」缺少命令。"));
                 }
-                if !icon.is_empty() && !is_svg_icon_path(icon) {
+                if !icon.is_empty() && !is_valid_icon_value(icon) {
                     return post_dialog_error(&format!(
-                        "智能体「{name}」的图标必须是插件包内的相对 .svg 路径，例如 icons/claude.svg。"
+                        "智能体「{name}」的图标必须是相对 .svg 路径或上传的 PNG 图标。"
                     ));
                 }
                 if agents.iter().any(|agent| agent.name == name) {
@@ -675,16 +675,20 @@ fn open_agent_terminal(
         shells: shells().iter().map(|s| (*s).to_owned()).collect(),
     })
     .map_err(|error| Error::Invalid(error.to_string()))?;
+    let icon = icon.trim();
+    let (tab_icon, icon_data) = if is_png_icon_data(icon) {
+        (None, Some(icon.to_owned()))
+    } else if icon.is_empty() {
+        (Some("terminal".to_owned()), None)
+    } else {
+        (Some(icon.to_owned()), None)
+    };
     host::open_web_tab(&WebTab {
         tab_id: WEB_TAB_ID.to_owned(),
         key: key.to_owned(),
         title: title.to_owned(),
-        icon: Some(if icon.trim().is_empty() {
-            "terminal".to_owned()
-        } else {
-            icon.trim().to_owned()
-        }),
-        icon_data: None,
+        icon: tab_icon,
+        icon_data,
         params: Some(params),
         badge: None,
         badge_tooltip: None,
@@ -1099,7 +1103,7 @@ fn sync_titles(ctx: &Invocation) -> bool {
     changed
 }
 
-/// 配置图标必须是插件包内的相对 SVG 路径。
+/// 配置图标必须是插件包内的相对 SVG 路径，或 OpenIDEA 支持的 PNG 数据 URI。
 fn is_svg_icon_path(path: &str) -> bool {
     let path = path.trim();
     !path.is_empty()
@@ -1109,7 +1113,26 @@ fn is_svg_icon_path(path: &str) -> bool {
         && !path.contains('\\')
         && !path.contains(':')
         && !path.chars().any(char::is_control)
-        && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+fn is_png_icon_data(value: &str) -> bool {
+    let value = value.trim();
+    let Some(payload) = value.strip_prefix("data:image/png;base64,") else {
+        return false;
+    };
+    !payload.is_empty()
+        && payload.len() <= 4 * 1024 * 1024
+        && payload.len() % 4 == 0
+        && payload
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+}
+
+fn is_valid_icon_value(value: &str) -> bool {
+    is_svg_icon_path(value) || is_png_icon_data(value)
 }
 
 /// 会话标题：去掉控制字符、限长 40 个字。
@@ -1375,7 +1398,7 @@ mod host_tests {
     use openidea_plugin::mock::MockHost;
     use openidea_plugin::views::Views;
 
-    const CLAUDE_AGENT: &str = r#"[{"id":"a1","name":"Claude Code","command":"claude","args":"--dangerously-skip-permissions",\"icon\":\"icons/claude.svg\"}]"#;
+    const CLAUDE_AGENT: &str = r#"[{"id":"a1","name":"Claude Code","command":"claude","args":"--dangerously-skip-permissions","icon":"icons/claude.svg"}]"#;
 
     fn config(mock: &MockHost) {
         host::storage::set(AGENTS_KEY, CLAUDE_AGENT).unwrap();
