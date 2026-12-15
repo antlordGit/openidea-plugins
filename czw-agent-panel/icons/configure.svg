@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none">
+  <!-- antlord-agents 配置：滑轨 + 旋钮。 -->
+  <path d="M3 8.5h3.6M11.4 8.5H21" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+  <circle cx="9.2" cy="8.5" r="2.2" stroke="currentColor" stroke-width="1.8"/>
+  <path d="M3 15.5h7.4M15.2 15.5H21" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+  <circle cx="13" cy="15.5" r="2.2" stroke="currentColor" stroke-width="1.8"/>
+</svg>

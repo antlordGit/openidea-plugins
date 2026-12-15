@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none">
+  <!-- antlord-commit: Git 提交节点 + 上方智能星芒；单色 currentColor，跟随主题。 -->
+  <circle cx="12" cy="15" r="3.8" stroke="currentColor" stroke-width="1.9"/>
+  <path d="M2.9 15H8.2M15.8 15h4.9" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+  <path d="M12 1.9l1.35 1.85 1.85 1.35-1.85 1.35L12 8.3l-1.35-1.85L8.8 5.1l1.85-1.35z" fill="currentColor"/>
+</svg>

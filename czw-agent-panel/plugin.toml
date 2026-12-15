@@ -75,20 +75,16 @@ height = 420
 id = "new"
 title = "antlord-agents: 新建会话"
 category = "antlord-agents"
+icon = "icons/new.svg"
 
 [[contributes.commands]]
 id = "configure"
 title = "antlord-agents: 配置智能体"
 category = "antlord-agents"
+icon = "icons/configure.svg"
 
 [[contributes.commands]]
 id = "open"
 title = "antlord-agents: 打开面板"
 category = "antlord-agents"
-
-# 第二个入口：状态栏上的按钮，点一下就把面板叫到前面。
-[[contributes.statusBar]]
-id = "agent-panel"
-text = "智能体"
-command = "open"
-tooltip = "打开antlord-agents面板"
+icon = "icons/open.svg"

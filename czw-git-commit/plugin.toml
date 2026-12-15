@@ -3,6 +3,8 @@ name = "antlord-commit"
 version = "0.1.0"
 description = "根据勾选的代码改动生成提交信息。"
 categories = ["vcs", "ai"]
+# 插件列表与市场里显示的图标（包内 SVG，单色 currentColor）。
+icon = "icons/plugin.svg"
 wasm = "dist/plugin.wasm"
 
 [engines]
@@ -19,7 +21,7 @@ schema = "settings.schema.json"
 id = "generate"
 title = "antlord-commit: 生成提交信息"
 category = "antlord-commit"
-icon = "sparkles"
+# 不设 icon：提交工具栏会回落到清单里的图标，与插件列表保持一致。
 
 [[contributes.menus]]
 menu = "commit.message"
