@@ -1,0 +1,11 @@
+# macOS
+.DS_Store
+
+# 构建缓存（cargo 的 CARGO_TARGET_DIR 指向这里）
+/.cargo-target/
+
+# 发布者私钥与本地插件状态：私钥绝不能进仓库
+/.openidea/
+
+# 本地打出的签名包与预览产物（作为 Release 资产上传，不提交）
+/release/
