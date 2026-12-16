@@ -287,7 +287,17 @@
       return;
     }
     if (message && message.op === "input" && typeof message.data === "string" && !state.ended) {
-      post({ op: "pty-input", sessionId: state.sid, data: message.data });
+      const data = message.data;
+      // CLI 会把「命令文字 + \r」整段当成粘贴，\r 被插入成换行而不是提交。
+      // 拆成两次独立输入，让结尾的回车被识别为一次真实按键，从而执行 /rename。
+      if (data.endsWith("\r")) {
+        post({ op: "pty-input", sessionId: state.sid, data: data.slice(0, -1) });
+        setTimeout(function () {
+          if (!state.ended) post({ op: "pty-input", sessionId: state.sid, data: "\r" });
+        }, 50);
+      } else {
+        post({ op: "pty-input", sessionId: state.sid, data: data });
+      }
       return;
     }
     if (message && message.op === "title" && typeof message.title === "string") {
