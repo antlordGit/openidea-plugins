@@ -4,19 +4,19 @@ OpenIDEA 插件集合，由发布者 `antlord` 维护。
 
 ## 插件
 
-- `antlord.agent-panel`：智能体终端面板插件，源码目录为 `czw-agent-panel`。
+- `antlord.agent-panel`：智能体终端面板插件，源码目录为 `antlord-agents`。
   - 在右侧边栏管理 Claude Code、Codex、CodeBuddy 等 CLI 智能体会话；
   - 每个会话在主体区域打开独立的 Web Tab 终端；
   - 支持快捷指令浮层、粘贴图片、全局搜索快捷键等。
-- `antlord.commit`：智能体提交信息插件，源码目录为 `czw-git-commit`。
+- `antlord.commit`：智能体提交信息插件，源码目录为 `antlord-commit`。
   - 读取提交面板中当前勾选的文件/代码块差异；
   - 通过 OpenAI Chat Completions 兼容接口生成提交信息并回填到提交信息框。
 
 ## 目录结构
 
 ```text
-czw-agent-panel/   antlord.agent-panel 插件源码
-czw-git-commit/    antlord.commit 插件源码
+antlord-agents/    antlord.agent-panel 插件源码
+antlord-commit/    antlord.commit 插件源码
 ```
 
 每个插件目录下的 `README.md` 提供该插件的安装、权限、用法和实现说明。
@@ -33,12 +33,12 @@ czw-git-commit/    antlord.commit 插件源码
 插件使用 `openidea-plugin` CLI 构建、检查和本地链接：
 
 ```sh
-openidea-plugin build czw-agent-panel
-openidea-plugin check czw-agent-panel
-openidea-plugin link czw-agent-panel
+openidea-plugin build antlord-agents
+openidea-plugin check antlord-agents
+openidea-plugin link antlord-agents
 ```
 
-`czw-git-commit` 同理，将目录名替换为 `czw-git-commit`。
+`antlord-commit` 同理，将目录名替换为 `antlord-commit`。
 
 ## 联系作者
 

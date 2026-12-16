@@ -6,10 +6,10 @@
 ## 安装（开发中）
 
 ```sh
-openidea-plugin build czw-agent-panel
-openidea-plugin check czw-agent-panel
-cargo test --manifest-path czw-agent-panel/Cargo.toml --lib
-openidea-plugin link czw-agent-panel     # 然后在设置 › 插件里授权
+openidea-plugin build antlord-agents
+openidea-plugin check antlord-agents
+cargo test --manifest-path antlord-agents/Cargo.toml --lib
+openidea-plugin link antlord-agents     # 然后在设置 › 插件里授权
 ```
 
 权限：

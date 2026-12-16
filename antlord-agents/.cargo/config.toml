@@ -2,4 +2,4 @@
 # 把 cargo 的构建产物放到插件目录之外，避免 target/ 的成千上万个文件
 # 让 IDE 认为安装包在不停变化（会触发重新授权/卸载入口）。
 [build]
-target-dir = "../../.cargo-target/czw-agent-panel"
+target-dir = "../../.cargo-target/antlord-agents"
