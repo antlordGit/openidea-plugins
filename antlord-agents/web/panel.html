@@ -74,14 +74,10 @@
   }
   .row:hover { background: var(--openidea-bg-hover, rgba(255, 255, 255, 0.06)); }
   .row.active { background: var(--openidea-bg-selected, rgba(76, 141, 255, 0.2)); }
-  .dot {
-    flex: 0 0 auto; width: 8px; height: 8px; margin-top: 6px; border-radius: 50%;
-    background: var(--openidea-fg-faint, #7a8290);
-  }
+  .lead { flex: 0 0 auto; display: flex; flex-direction: column; align-items: center; }
   .agent-icon {
-    flex: 0 0 auto; width: 20px; height: 20px; margin-top: 2px; object-fit: contain;
+    order: -1; flex: 0 0 auto; width: 20px; height: 20px; margin-top: 4px; object-fit: contain;
   }
-  .row.running .dot { background: var(--openidea-success, #3fb950); }
   .row.running .title { color: var(--openidea-fg-strong, var(--openidea-fg, #e6eaf2)); }
   .text { flex: 1 1 auto; min-width: 0; padding-right: 12px; }
   .title {
@@ -355,7 +351,8 @@
       else delete selected[session.id];
       render();
     });
-    node.appendChild(pick);
+    var lead = element('div', 'lead');
+    lead.appendChild(pick);
     var iconUrl = sessionIconUrl(session.icon);
     if (iconUrl) {
       var icon = element('img', 'agent-icon');
@@ -363,10 +360,9 @@
       icon.alt = '';
       icon.setAttribute('aria-hidden', 'true');
       icon.addEventListener('error', function () { icon.remove(); });
-      node.appendChild(icon);
+      lead.appendChild(icon);
     }
-    node.appendChild(element('span', 'dot'));
-
+    node.appendChild(lead);
     var text = element('div', 'text');
     var title = element('div', 'title');
     title.title = '双击可修改标题';

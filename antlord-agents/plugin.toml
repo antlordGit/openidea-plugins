@@ -53,7 +53,7 @@ id = "agent-sessions"
 title = "antlord-agents"
 # 侧边栏图标用包内的 SVG（icons/agents.svg，已去掉 DTD/实体，单色 currentColor）。
 icon = "icons/agents.svg"
-location = "right"
+location = "left"
 
 [[contributes.webTabs]]
 id = "agent-terminal"
