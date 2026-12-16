@@ -1,6 +1,6 @@
 id = "antlord.commit"
 name = "antlord-commit"
-version = "0.1.0"
+version = "0.1.2"
 description = "根据勾选的代码改动生成提交信息。"
 categories = ["vcs", "ai"]
 # 插件列表与市场里显示的图标（包内 SVG，单色 currentColor）。
