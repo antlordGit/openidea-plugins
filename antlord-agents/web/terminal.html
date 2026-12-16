@@ -218,9 +218,10 @@
   const state = { params: null, terminal: null, fit: null, sid: "main", shellIndex: -1, fallback: false, ended: false, title: "" };
   const quickEl = document.getElementById("quick");
   const tipEl = document.getElementById("tip");
-  // Ctrl-A 到行首 + Ctrl-K 删到行尾：先清掉输入框里已有的文字，再输入并回车执行。
-  // 这两个都是 readline / Claude Code 的默认绑定，两条路径都成立。
-  const CLEAR_LINE = "\u0001\u000b";
+  // 清空输入框：发 DEL（退格）而不是 Ctrl-A / Ctrl-K。
+  // CodeBuddy 这类 TUI 不认这两个行编辑键，会把它们当普通字符渲染成乱码，
+  // 其中 \u000b 还会被当成换行，导致后面的回车变成换行而不是提交。
+  const CLEAR_KEYS = "\u007f".repeat(256);
   let quickCommands = [];
   // 浮层被拖到的位置；null 表示用默认的右下角。
   let quickPosition = null;
@@ -352,7 +353,7 @@
     const { cols, rows } = dimensions();
     post({ op: "pty-resize", sessionId: state.sid, cols, rows });
   };
-  // 点一下快捷指令：覆盖终端里已有的输入，然后立即回车执行。
+  // 点一下快捷指令：先清掉输入框里已有的文字，再输入命令，最后单独补一次回车立即执行。
   const runQuick = (command) => {
     const content = String((command && command.content) || "").trim();
     if (!content) return;
@@ -360,7 +361,14 @@
       setStatus("终端已停止，重新打开会话后再试。", true);
       return;
     }
-    post({ op: "pty-input", sessionId: state.sid, data: CLEAR_LINE + content + "\r" });
+    const sid = state.sid;
+    post({ op: "pty-input", sessionId: sid, data: CLEAR_KEYS });
+    post({ op: "pty-input", sessionId: sid, data: content });
+    // 和改名一致：命令文字和回车必须分两次发，否则 CLI 会把整段当成粘贴，
+    // \r 被插入成换行，命令不会提交执行。
+    window.setTimeout(() => {
+      if (!state.ended) post({ op: "pty-input", sessionId: sid, data: "\r" });
+    }, 50);
     state.terminal && state.terminal.focus();
   };
 
