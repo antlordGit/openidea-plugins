@@ -67,7 +67,7 @@ openidea-plugin link antlord-agents     # 然后在设置 › 插件里授权
 
 在「配置智能体」弹框中可以直接点击「上传 PNG」，通过系统文件选择器选择 PNG 图标。插件会把图标保存为 `data:image/png;base64,...`，并同时显示在会话列表和 Web Tab 标题栏；PNG 解码后不能超过 32 KiB，尺寸还需符合 OpenIDEA Web Tab 的 1×1 至 256×256 限制。
 
-原有的插件包内 SVG 路径仍然兼容，例如 `icons/claude.svg` 或本插件自带的 `icons/agents.svg`。路径必须是相对路径、以 `.svg` 结尾，不能是绝对路径、URL、路径穿越路径或 inline SVG 内容。未填写图标时，Web Tab 使用内置 `terminal` 图标，会话列表不显示智能体图标。
+原有的插件包内 SVG 路径仍然兼容，例如 `icons/claude.svg` 或本插件自带的 `icons/plugin.svg`。路径必须是相对路径、以 `.svg` 结尾，不能是绝对路径、URL、路径穿越路径或 inline SVG 内容。未填写图标时，Web Tab 使用内置 `terminal` 图标，会话列表不显示智能体图标。
 
 ## 会话 id 与标题
 

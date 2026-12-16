@@ -1,6 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none">
-  <!-- antlord-agents: 终端窗口 + 智能体星芒；单色 currentColor，跟随主题。 -->
-  <rect x="2.6" y="2.6" width="18.8" height="18.8" rx="4.6" stroke="currentColor" stroke-width="1.8"/>
-  <path d="M7.6 8.9 11.2 12.5 7.6 16.1" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M16.3 8.9l1.47 2.03 2.03 1.47-2.03 1.47-1.47 2.03-1.47-2.03L12.8 12.4l2.03-1.47z" fill="currentColor"/>
-</svg>
