@@ -1,0 +1,437 @@
+#!/usr/bin/env python3
+"""Transparent PTY relay for the agent terminal.
+
+The IDE destroys a Web Tab's PTY whenever the page is unmounted (for example
+when the tab is dragged to another split or window), which would otherwise kill
+the agent process. This script keeps the agent in its own PTY inside a detached
+"server" process and lets a freshly mounted page attach a new "client" relay:
+
+* the server holds the agent's PTY and replays what it buffered to a new client;
+* the client only forwards bytes, so ANSI/truecolor output is never rewritten;
+* the client never exits on its own stdin closing: only the socket closing ends
+  it, so a rebuilt page can attach while the agent keeps running.
+
+Diagnostics go to broker.log next to this file, because a terminal page has no
+console to report them to.
+"""
+import argparse
+import errno
+import fcntl
+import json
+import os
+import pty
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import tty
+
+MAX_BUFFER = 1 << 20
+FRAME = struct.Struct(">BI")
+LOG_NAME = "broker.log"
+LOG_LIMIT = 256 << 10
+# 智能体退出后仍等待客户端接管的秒数（客户端可能刚启动，正在连接）。
+LINGER = 1.5
+# 写不动一个客户端时的超时：超过就断开它，避免整条会话被卡住。
+SEND_TIMEOUT = 30.0
+
+
+def log(message):
+    """Append one line next to this script; logging never breaks the relay."""
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), LOG_NAME)
+        try:
+            if os.path.getsize(path) > LOG_LIMIT:
+                with open(path, "rb") as handle:
+                    kept = handle.read()[-LOG_LIMIT // 2:]
+                with open(path, "wb") as handle:
+                    handle.write(kept)
+        except OSError:
+            pass
+        stamp = time.strftime("%m-%d %H:%M:%S")
+        with open(path, "a", encoding="utf-8", errors="replace") as handle:
+            handle.write("%s %d %s\n" % (stamp, os.getpid(), message))
+    except OSError:
+        pass
+
+
+def socket_path(identifier):
+    return os.path.join(tempfile.gettempdir(), identifier + ".sock")
+
+
+def packet(kind, data=b""):
+    return FRAME.pack(kind, len(data)) + data
+
+
+def set_size(fd, cols, rows):
+    try:
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    except OSError:
+        pass
+
+
+def kill_child(pid, sig=signal.SIGTERM):
+    try:
+        os.killpg(pid, sig)
+    except OSError:
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+
+def server(identifier, program, args):
+    path = socket_path(identifier)
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    server_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server_socket.bind(path)
+    os.chmod(path, 0o600)
+    server_socket.listen(1)
+    server_socket.setblocking(False)
+    pid, master = pty.fork()
+    if pid == 0:
+        try:
+            os.execvp(program, [program] + args)
+        except OSError as error:
+            sys.stderr.write("broker: cannot run %s: %s\n" % (program, error))
+            sys.stderr.flush()
+            os._exit(127)
+    log("server start id=%s program=%s args=%s pid=%d" % (identifier, program, args, pid))
+    os.set_blocking(master, False)
+    client = None
+    received = bytearray()
+    output = bytearray()
+    alive = True
+    linger_until = 0.0
+    try:
+        while True:
+            readers = [server_socket]
+            if alive:
+                readers.append(master)
+            if client is not None:
+                readers.append(client)
+            try:
+                ready, _, _ = select.select(readers, [], [], 0.2)
+            except (OSError, ValueError):
+                break
+            if server_socket in ready:
+                try:
+                    new_client, _ = server_socket.accept()
+                except OSError:
+                    new_client = None
+                if new_client is not None:
+                    # 保持阻塞：回放缓冲和实时输出都用 sendall 一次写完。
+                    # 非阻塞 + sendall 在缓冲较大时会抛 BlockingIOError，
+                    # 结果是把刚连上的客户端直接关掉（页面看到“连上就断”）。
+                    # 超时是为了不因为一个不再读数据的客户端卡住整个会话。
+                    new_client.settimeout(SEND_TIMEOUT)
+                    if client is not None:
+                        try:
+                            client.close()
+                        except OSError:
+                            pass
+                    client = new_client
+                    log("server attached a client, replaying %d bytes" % len(output))
+                    received.clear()
+                    if output:
+                        try:
+                            client.sendall(packet(ord("D"), bytes(output)))
+                        except OSError:
+                            client.close()
+                            client = None
+            if alive and master in ready:
+                try:
+                    data = os.read(master, 65536)
+                except OSError as error:
+                    if error.errno in (errno.EIO, errno.EBADF):
+                        data = b""
+                        alive = False
+                        linger_until = time.time() + LINGER
+                    else:
+                        data = b""
+                if data:
+                    output.extend(data)
+                    if len(output) > MAX_BUFFER:
+                        del output[:-MAX_BUFFER]
+                    if client is not None:
+                        try:
+                            client.sendall(packet(ord("D"), data))
+                        except OSError:
+                            client.close()
+                            client = None
+            if client is not None and client in ready:
+                try:
+                    received.extend(client.recv(65536))
+                except OSError:
+                    received.clear()
+                    client.close()
+                    client = None
+                if client is None:
+                    continue
+                while len(received) >= FRAME.size:
+                    kind, size = FRAME.unpack(received[:FRAME.size])
+                    if size > (1 << 20):
+                        received.clear()
+                        client.close()
+                        client = None
+                        break
+                    if len(received) < FRAME.size + size:
+                        break
+                    data = bytes(received[FRAME.size:FRAME.size + size])
+                    del received[:FRAME.size + size]
+                    if kind == ord("I"):
+                        try:
+                            os.write(master, data)
+                        except OSError:
+                            pass
+                    elif kind == ord("R") and len(data) == 4:
+                        cols, rows = struct.unpack(">HH", data)
+                        set_size(master, cols, rows)
+                        try:
+                            os.killpg(pid, signal.SIGWINCH)
+                        except OSError:
+                            pass
+                    elif kind == ord("Q"):
+                        log("server got quit, ending %s" % program)
+                        kill_child(pid)
+                        alive = False
+                        break
+            if alive:
+                try:
+                    waited, _ = os.waitpid(pid, os.WNOHANG)
+                except ChildProcessError:
+                    waited = pid
+                if waited:
+                    log("server child %s ended" % program)
+                    alive = False
+                    linger_until = time.time() + LINGER
+            elif time.time() > linger_until:
+                # 智能体已经结束：留一小段窗口，让刚启动的客户端还能读走最后的输出，
+                # 到点就收工（客户端随后读到 EOF，按退出处理）。
+                break
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except OSError:
+                pass
+        try:
+            server_socket.close()
+        except OSError:
+            pass
+        if alive:
+            kill_child(pid)
+        try:
+            os.close(master)
+        except OSError:
+            pass
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        log("server stop id=%s" % identifier)
+
+
+def connect(path, timeout=5.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            client.connect(path)
+            return client
+        except OSError:
+            time.sleep(0.05)
+    raise RuntimeError("broker connection timed out")
+
+
+def start_server(identifier, program, args):
+    argv = [
+        sys.executable,
+        os.path.abspath(__file__),
+        "server",
+        "--id",
+        identifier,
+        "--program",
+        program,
+        "--args-json",
+        json.dumps(args),
+    ]
+    subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        start_new_session=True,
+    )
+
+
+def terminal_size(fallback_cols, fallback_rows):
+    try:
+        size = os.get_terminal_size(0)
+        if size.columns >= 2 and size.lines >= 1:
+            return max(2, min(500, size.columns)), max(1, min(500, size.lines))
+    except OSError:
+        pass
+    return max(2, min(500, fallback_cols)), max(1, min(500, fallback_rows))
+
+
+def client(identifier, program, args, cols, rows):
+    path = socket_path(identifier)
+    log("client start id=%s program=%s cols=%d rows=%d" % (identifier, program, cols, rows))
+    try:
+        client_socket = connect(path, 0.2)
+        log("client attached to a running server")
+    except RuntimeError:
+        try:
+            start_server(identifier, program, args)
+            log("client started a server")
+        except OSError as error:
+            log("client could not start a server: %s" % error)
+            sys.stderr.write("broker: cannot start the relay server (%s)\n" % error)
+            sys.stderr.flush()
+            return 4
+        try:
+            client_socket = connect(path, 5.0)
+            log("client attached to the new server")
+        except RuntimeError:
+            log("client gave up waiting for the server")
+            sys.stderr.write("broker: the relay server did not start\n")
+            sys.stderr.flush()
+            return 4
+    resize = [True]
+    saved = [None]
+
+    def on_resize(_signum, _frame):
+        resize[0] = True
+
+    try:
+        signal.signal(signal.SIGWINCH, on_resize)
+    except (ValueError, OSError):
+        pass
+    try:
+        saved[0] = termios.tcgetattr(0)
+        tty.setraw(0)
+    except (termios.error, OSError):
+        saved[0] = None
+    code = 0
+    stdin_open = True
+    received = bytearray()
+    try:
+        while True:
+            if resize[0]:
+                resize[0] = False
+                cols, rows = terminal_size(cols, rows)
+                try:
+                    client_socket.sendall(packet(ord("R"), struct.pack(">HH", cols, rows)))
+                except OSError as error:
+                    # 服务端可能已经收工；先别退出，继续读它缓冲的最后一段输出。
+                    log("client cannot send the size: %s" % error)
+            readers = [client_socket]
+            if stdin_open:
+                readers.append(0)
+            try:
+                ready, _, _ = select.select(readers, [], [], 0.2)
+            except OSError:
+                break
+            except (KeyboardInterrupt, SystemExit):
+                break
+            if stdin_open and 0 in ready:
+                try:
+                    data = os.read(0, 65536)
+                except OSError:
+                    data = b""
+                if data:
+                    try:
+                        client_socket.sendall(packet(ord("I"), data))
+                    except OSError as error:
+                        log("client cannot send input: %s" % error)
+                        code = 7
+                        break
+                else:
+                    # 宿主销毁这个 PTY 时 stdin 会立刻 EOF；但会话本身可能被
+                    # 重建后重新附着，所以只停止转发输入，输出照常转发。
+                    stdin_open = False
+                    log("client stdin closed, still relaying output")
+            if client_socket in ready:
+                try:
+                    data = client_socket.recv(65536)
+                except OSError:
+                    data = b""
+                if not data:
+                    # 服务端结束或被新的客户端顶替：结束本客户端。
+                    log("client socket closed")
+                    code = 3
+                    break
+                received.extend(data)
+                while len(received) >= FRAME.size:
+                    kind, size = FRAME.unpack(received[:FRAME.size])
+                    if len(received) < FRAME.size + size:
+                        break
+                    frame = bytes(received[FRAME.size:FRAME.size + size])
+                    del received[:FRAME.size + size]
+                    if kind == ord("D") and frame:
+                        try:
+                            os.write(1, frame)
+                        except OSError:
+                            pass
+    finally:
+        if saved[0] is not None:
+            try:
+                termios.tcsetattr(0, termios.TCSADRAIN, saved[0])
+            except (termios.error, OSError):
+                pass
+        try:
+            client_socket.close()
+        except OSError:
+            pass
+        log("client stop code=%d" % code)
+    return code
+
+
+def stop(identifier):
+    try:
+        sock = connect(socket_path(identifier), 0.5)
+        sock.sendall(packet(ord("Q")))
+        sock.close()
+        log("stop requested id=%s" % identifier)
+    except RuntimeError:
+        pass
+
+
+def main(argv):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("mode", choices=["client", "server", "stop"])
+    parser.add_argument("--id", required=True)
+    parser.add_argument("--program")
+    parser.add_argument("--args-json", default="[]")
+    parser.add_argument("--cols", type=int, default=100)
+    parser.add_argument("--rows", type=int, default=28)
+    parsed = parser.parse_args(argv)
+    if parsed.mode == "server":
+        server(parsed.id, parsed.program, json.loads(parsed.args_json))
+        return 0
+    if parsed.mode == "client":
+        return client(parsed.id, parsed.program, json.loads(parsed.args_json), parsed.cols, parsed.rows)
+    stop(parsed.id)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Exception as error:  # noqa: BLE001 - the page only sees stderr
+        import traceback
+
+        log("crash: %s" % traceback.format_exc().replace("\n", " | "))
+        sys.stderr.write("broker: %s\n" % error)
+        sys.stderr.flush()
+        sys.exit(5)

@@ -15,7 +15,8 @@ openidea-plugin link antlord-agents     # 然后在设置 › 插件里授权
 权限：
 
 - `storage`、`project.read`（必选，低风险）：保存配置与会话、读取项目根目录。
-- `process:<命令>`（可选，高风险）：允许 Web Tab 的 PTY 直接启动对应智能体或 shell；未授权时页面会依次尝试已授权的 shell。
+- `process:<命令>`（可选，高风险）：清单只声明插件实际使用的进程：内置识别的 `claude`、`codex`、`codebuddy`，以及 shell 退路 `zsh`、`bash`、`sh`、`pwsh`、`powershell`；透明代理由已授权 shell 启动，不单独增加进程权限。
+  - 其他自定义智能体命令无需单独声明 `process:<命令>`，可通过已授权的 shell 和透明代理启动。
 - `ide.commands`（可选，高风险）：让终端页面里的全局搜索快捷键调用 IDE 自带的「在文件中查找」动作；未授权时终端仍可正常使用，只是不会响应这个快捷键。
 
 ## 用法
@@ -24,12 +25,13 @@ openidea-plugin link antlord-agents     # 然后在设置 › 插件里授权
 2. 工具栏可配置智能体、刷新、全选和新建会话。参数按 shell 规则拆分，支持引号和反斜杠；可为每个智能体填写插件包内的相对 SVG 图标路径，或点击「上传 PNG」从本机选择 PNG 图标。
 3. 点 **＋** 选择已配置的智能体：
    - 在当前项目根目录打开一个主体区域 Web Tab，标题只显示会话纯标题，标签图标显示智能体 SVG；
-   - Web Tab 页面加载 xterm.js，并只创建一个属于自己的 PTY；
+   - Web Tab 页面加载 xterm.js，并只创建一个属于自己的 PTY；智能体进程放在透明 PTY 代理里；
+   - 拖动会话标签到编辑器的其他分屏/窗口并排展示时，宿主重建 Web Tab 页面会重新连接原来的代理会话，智能体进程不会被停止或新建；
    - 会话列表新增「运行中」记录，并在会话标题左侧显示相同的智能体图标。
 4. 点会话会重新聚焦同一个 Web Tab，不会创建第二个 PTY。已停止的会话会按原有恢复逻辑尝试继续对话，找不到会话 id 时先询问是否新开。
 5. 在侧边栏双击会话标题可以改名；运行中的 Web Tab 会收到 `/rename 新标题` 输入。
    反过来，直接在终端里敲 `/rename 新标题` 也会立即同步 Web Tab 窗口标题和会话列表标题（不再把 `/rename` 反向输入终端，避免重复执行）。
-6. 关闭会话前只确认一次；确认后直接关闭对应 Web Tab（即使状态已是「已停止」也会关掉仍开着的窗口）。页面卸载会销毁它的 PTY，多个会话可以同时关闭，不需要等待前一个终端退出。
+6. 关闭会话前只确认一次；确认后直接关闭对应 Web Tab，并显式结束它的透明代理会话（即使状态已是「已停止」也会关掉仍开着的窗口），多个会话可以同时关闭，不需要等待前一个终端退出。
 
 ## 快捷指令
 
@@ -114,7 +116,8 @@ claude / codebuddy 另外还会从各自的 `custom-title.json` 轮询同步标�
 | --- | --- |
 | `plugin.toml` | API 1.23、Web Tab、面板、配置对话框、命令和权限声明 |
 | `src/lib.rs` | 会话存储、Web Tab 生命周期、恢复、标题同步、快捷指令和面板消息处理 |
-| `web/terminal.html` | 主体区域终端页面：xterm.js、PTY 消息桥接、shell 退路、可拖动的快捷指令浮层 |
+| `web/terminal.html` | 主体区域终端页面：xterm.js、PTY 消息桥接、透明代理连接、shell 退路、可拖动的快捷指令浮层 |
+| `web/pty-broker.py` | 透明 PTY 代理：保留智能体进程并原样转发终端字节，页面重建后可重新连接 |
 | `web/xterm.js` / `web/addon-fit.js` / `web/xterm.css` | 随插件打包的 xterm.js 资源；CSP 无网络，因此不使用 CDN |
 | `web/panel.html` | 侧边栏会话面板 |
 | `web/settings.html` | 配置对话框：配置智能体 / 配置快捷指令两个标签页 |
@@ -123,7 +126,7 @@ claude / codebuddy 另外还会从各自的 `custom-title.json` 轮询同步标�
 
 - `host::open_web_tab` 用 `agent-<id>` 作为 key，在主体区域创建或聚焦一个窗口；
 - `terminal.html` 通过官方 Web frame PTY 协议发送 `pty-spawn`、`pty-input`、`pty-resize`、`pty-kill`，并确认 `pty-data`；
-- Web Tab 标题只显示会话纯标题；PTY 退出、页面卸载或 Web Tab 关闭时，插件都会把对应会话立即标记为「已停止」；
+- Web Tab 标题只显示会话纯标题；PTY 退出或宿主确认 Web Tab 关闭时，插件才会把对应会话标记为「已停止」。标签跨窗口迁移造成的页面重挂不会触发退出；重挂页面会先按会话 key 向插件请求恢复参数，再连接透明代理的 Unix socket（没有则用恢复参数创建），原始 ANSI/真彩色字节不经过解析或改写；
 - 批量关闭直接调用 `host::close_web_tab`，所有目标窗口立即进入关闭流程。
 
 ## 已知限制
@@ -131,6 +134,9 @@ claude / codebuddy 另外还会从各自的 `custom-title.json` 轮询同步标�
 - Web frame PTY 的工作目录固定为当前项目根目录，不能像 `open_terminal_session_in` 一样指定子目录。
 - 每个插件最多同时拥有 8 个 Web frame PTY。
 - `process:<命令>` 必须在插件权限中声明并由用户授予；自定义命令未获授权时，需要至少授予一个 shell（如 `process:zsh` 或 `process:bash`）作为退路。
-- 这是插件自绘的 xterm.js 终端，不是 IDE 原生 Terminal 工具窗口标签；但每个窗口与 PTY 的生命周期是一一对应的。
+- 拖动分屏时保持智能体进程依赖已授权的 shell 和本机 Python 3；缺少 Python 3 或处于 Windows 环境时不走代理，直接按原命令启动（此时拖动重建 Web Tab 会按恢复参数重开会话），并在终端里说明原因，不会悄悄改成直接启动智能体。
+- 代理链路断开时会先重试一次连接，仍然失败才报错：错误信息里带上真实原因，不再退回直接启动智能体（清单不声明各智能体的 `process:`，直接启动只会被宿主拒绝）。
+- 代理脚本和终端页面的诊断行写在插件私有目录的 `broker.log`（超过 256 KiB 自动截半），排查"终端没起来"时先看这个文件。
+- 这是插件自绘的 xterm.js 终端，不是 IDE 原生 Terminal 工具窗口标签；每个窗口的可见 PTY 与页面一一对应，但智能体进程在透明代理会话中生存。
 - 插件页面受沙箱 CSP 约束，xterm.js 资源必须随插件打包，不能从 CDN 加载。
 - 会话标题默认是「新会话」；改名是否被智能体接受取决于它是否支持 `/rename`。

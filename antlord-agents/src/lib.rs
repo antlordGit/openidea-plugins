@@ -47,12 +47,16 @@ if (urls) {
 }
 out.join("\n");' 2>/dev/null"#;
 /// Windows：读资源管理器复制的文件列表，-STA 是访问剪贴板的要求。
-const WINDOWS_CLIPBOARD_PATHS: &str =
-    r#"powershell -NoProfile -STA -Command "Get-Clipboard -Format FileDropList | ForEach-Object { $_.FullName }""#;
+const WINDOWS_CLIPBOARD_PATHS: &str = r#"powershell -NoProfile -STA -Command "Get-Clipboard -Format FileDropList | ForEach-Object { $_.FullName }""#;
 /// Linux：freedesktop 剪贴板的 text/uri-list（X11 / Wayland 各一条命令）。
 const X11_CLIPBOARD_PATHS: &str = "xclip -selection clipboard -t text/uri-list -o 2>/dev/null";
 const WAYLAND_CLIPBOARD_PATHS: &str = "wl-paste --type text/uri-list 2>/dev/null";
 const SESSIONS_PREFIX: &str = "sessions:";
+/// 透明 PTY 代理：Web Tab 因拖动重建时，代理保留智能体 PTY 并让新页面重新连接。
+/// 名字里带协议版本：代理脚本/帧格式不兼容时改这里，旧版本残留的服务端就再也不会被接管。
+const BROKER_PREFIX: &str = "antlord2-";
+const BROKER_SCRIPT_NAME: &str = "pty-broker.py";
+const BROKER_SCRIPT: &str = include_str!("../web/pty-broker.py");
 /// 新会话的标题；主体区域标签页只显示这个纯标题。
 const NEW_TITLE: &str = "新会话";
 /// 每个会话对应一个主体区域 Web Tab；页面内部只持有这一个 PTY。
@@ -178,6 +182,12 @@ struct TerminalTabParams {
     /// 浮层上次被拖到的位置；没拖过就是 None（默认停在右下角）。
     #[serde(default)]
     quick_position: Option<QuickPosition>,
+    /// 透明 PTY 代理的稳定会话名。
+    #[serde(default)]
+    broker_id: String,
+    /// 透明 PTY 代理脚本路径。
+    #[serde(default)]
+    broker_script: String,
 }
 
 /// 面板里的一条会话，按项目存储。
@@ -220,6 +230,8 @@ pub struct AgentPanel {
     pending_focus_key: Option<String>,
     /// 正在等待终端 pong 的会话 key；收到回应就不重启，超时才按停止会话恢复。
     pending_probe_key: Option<String>,
+    /// 等待延迟清理的代理会话：`(会话 key, 标签关闭时刻)`。
+    pending_broker_quits: Vec<(String, u64)>,
 }
 
 impl Plugin for AgentPanel {
@@ -256,6 +268,8 @@ impl Plugin for AgentPanel {
                         push_sessions(ctx);
                     }
                     watch_running_sessions(ctx);
+                } else if id == BROKER_QUIT_TIMER {
+                    self.flush_broker_quits();
                 } else if id == FOCUS_TIMER {
                     self.refocus_pending_terminal(ctx);
                 } else if id == PROBE_TIMER {
@@ -268,7 +282,7 @@ impl Plugin for AgentPanel {
             };
             if kind == "tab-closed" {
                 if let Some(key) = json_string_field(data, "key") {
-                    changed |= mark_session_stopped(ctx, &key);
+                    changed |= self.note_tab_closed(&key, ctx);
                 }
             } else if kind == "tab-message" {
                 let Some(key) = json_string_field(data, "key") else {
@@ -311,6 +325,19 @@ fn open_global_search(key: &str) {
 }
 
 /// Web Tab 自己拥有 PTY；页面发出退出消息或标签被用户关闭时更新面板状态。
+fn mark_session_running(ctx: &Invocation, key: &str) -> bool {
+    let mut sessions = load_sessions(ctx);
+    let Some(session) = sessions.iter_mut().find(|s| s.key == key) else {
+        return false;
+    };
+    if session.running {
+        return false;
+    }
+    session.running = true;
+    let _ = save_sessions(ctx, &sessions);
+    true
+}
+
 fn mark_session_stopped(ctx: &Invocation, key: &str) -> bool {
     let mut sessions = load_sessions(ctx);
     let Some(session) = sessions.iter_mut().find(|s| s.key == key) else {
@@ -392,7 +419,8 @@ impl Views for AgentPanel {
                     // 用户直接关闭主体区域的 Web Tab 时，宿主会杀掉该 Tab 的 PTY 并派发
                     // tab-closed。这里立即把对应会话标记为已停止并刷新面板；即便 key
                     // 匹配不到（例如会话刚被删除），也推一次数据，保证面板不残留“运行中”。
-                    mark_session_stopped(ctx, &key);
+                    // 透明代理会话延迟清理；若页面很快重新附着（探活重开或拖动），则保留原进程。
+                    let _ = self.note_tab_closed(&key, ctx);
                     push_sessions(ctx);
                     watch_running_sessions(ctx);
                     return Ok(());
@@ -400,6 +428,27 @@ impl Views for AgentPanel {
                 if let Some(message) = event.tab_message() {
                     if let Ok(value) = serde_json::from_str::<Value>(&message.text) {
                         match value["op"].as_str() {
+                            Some("terminal-bootstrap") => {
+                                self.broker_seen(&message.key, ctx);
+                                let fallback_program =
+                                    value["program"].as_str().unwrap_or_default();
+                                let fallback_args = value["args"]
+                                    .as_array()
+                                    .map(|items| {
+                                        items
+                                            .iter()
+                                            .filter_map(Value::as_str)
+                                            .map(str::to_owned)
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .unwrap_or_default();
+                                self.bootstrap_terminal(
+                                    &message.key,
+                                    fallback_program,
+                                    fallback_args,
+                                    ctx,
+                                );
+                            }
                             Some("session-exit") => {
                                 if mark_session_stopped(ctx, &message.key) {
                                     push_sessions(ctx);
@@ -408,10 +457,16 @@ impl Views for AgentPanel {
                             }
                             // 运行中的页面回应探活：确认终端还活着，不走恢复/--resume。
                             Some("terminal-pong") | Some("terminal-ready") => {
+                                self.broker_seen(&message.key, ctx);
                                 if self.pending_probe_key.as_deref() == Some(message.key.as_str()) {
                                     self.pending_probe_key = None;
                                     host::cancel_schedule(PROBE_TIMER);
                                 }
+                            }
+                            // 终端页面自己的诊断行：写进 broker.log，代理链路出问题时
+                            // 页面没有控制台，只能靠这份日志定位断在哪一步。
+                            Some("terminal-log") => {
+                                append_broker_log(value["text"].as_str().unwrap_or_default())
                             }
                             Some("rename") => {
                                 if let Some(title) = value["title"].as_str() {
@@ -515,12 +570,23 @@ impl AgentPanel {
         let Some(key) = self.pending_focus_key.take() else {
             return;
         };
-        let Some(session) = load_sessions(ctx).into_iter().find(|session| session.key == key) else {
+        let Some(session) = load_sessions(ctx)
+            .into_iter()
+            .find(|session| session.key == key)
+        else {
             return;
         };
         let args = parse_args(&session.args);
         let icon = effective_session_icon(&session, &load_agents());
-        if open_agent_terminal(&session.key, &session_tab_title(&session), &session.command, &args, &icon).is_ok() {
+        if open_agent_terminal(
+            &session.key,
+            &session_tab_title(&session),
+            &session.command,
+            &args,
+            &icon,
+        )
+        .is_ok()
+        {
             let _ = host::post_tab_message(WEB_TAB_ID, &session.key, r#"{"op":"focus"}"#);
         }
     }
@@ -546,6 +612,54 @@ impl AgentPanel {
         }
         let _ = host::close_web_tab(WEB_TAB_ID, &key);
         let _ = self.focus_session(&id, ctx);
+    }
+
+    /// 页面首次挂载时返回这个 key 对应会话的规范启动参数。
+    /// 跨窗口迁移可能重建 iframe；此时不能直接使用旧页面缓存的普通启动参数，
+    /// 否则原 PTY 被宿主卸载后会再次新建一条智能体会话。
+    fn bootstrap_terminal(
+        &mut self,
+        key: &str,
+        fallback_program: &str,
+        fallback_args: Vec<String>,
+        ctx: &Invocation,
+    ) {
+        let mut program = fallback_program.trim().to_owned();
+        let mut args = fallback_args;
+        let mut sessions = load_sessions(ctx);
+        if let Some(index) = sessions.iter().position(|session| session.key == key) {
+            let session = &sessions[index];
+            if !session.command.trim().is_empty() {
+                program = session.command.trim().to_owned();
+                args = parse_args(&session.args);
+            }
+            if let Some(profile) = profile_for(&program) {
+                let mut sid = session.sid.clone();
+                if sid.is_empty() && session.running {
+                    if let Some(root) = project_root(ctx) {
+                        let claimed = claimed_sids(&sessions, Some(index));
+                        if let Some(resolved) =
+                            resolve_sid(profile.id_command, &root, &claimed, session.created_ms)
+                        {
+                            sid = resolved;
+                            sessions[index].sid = sid.clone();
+                            let _ = save_sessions(ctx, &sessions);
+                        }
+                    }
+                }
+                if !sid.is_empty() {
+                    args = with_id(profile.resume_args, &sid);
+                }
+            }
+        }
+        let reply = json!({
+            "op": "terminal-launch",
+            "program": program,
+            "args": args,
+            "broker_id": broker_session_name(key),
+            "broker_script": broker_script_file().unwrap_or_default(),
+        });
+        let _ = host::post_tab_message(WEB_TAB_ID, key, &reply.to_string());
     }
 
     /// + 号：打开带图标的智能体选择对话框。
@@ -748,9 +862,50 @@ impl AgentPanel {
     /// 即使会话状态已经是「已停止」，也要关掉可能仍然开着的窗口，避免终端页面留在后台占用内存。
     fn queue_terminal_closes(&mut self, sessions: &[Session]) {
         for session in sessions {
+            // 透明代理会话在主 PTY 销毁后仍会保留智能体，真正删除/关闭会话时必须显式退出。
+            self.cancel_broker_quit(&session.key);
+            quit_broker_session(&session.key);
             // 先让终端页面主动 pty-kill 结束进程，再关闭 Web Tab 释放页面内存。
             let _ = host::post_tab_message(WEB_TAB_ID, &session.key, r#"{"op":"shutdown"}"#);
             let _ = host::close_web_tab(WEB_TAB_ID, &session.key);
+        }
+    }
+
+    /// 宿主确认 Web Tab 被关闭：标记会话停止，并延迟清理透明代理会话。
+    fn note_tab_closed(&mut self, key: &str, ctx: &Invocation) -> bool {
+        self.schedule_broker_quit(key);
+        mark_session_stopped(ctx, key)
+    }
+
+    /// 记录某个会话的终端页面最近还活着；另一个窗口/分屏里的页面附着时也会更新它。
+    fn broker_seen(&mut self, key: &str, ctx: &Invocation) {
+        let _ = host::storage::set(&broker_seen_key(key), &now_ms().to_string());
+        self.cancel_broker_quit(key);
+        let _ = mark_session_running(ctx, key);
+    }
+
+    fn cancel_broker_quit(&mut self, key: &str) {
+        self.pending_broker_quits.retain(|(item, _)| item != key);
+    }
+
+    fn schedule_broker_quit(&mut self, key: &str) {
+        self.cancel_broker_quit(key);
+        self.pending_broker_quits.push((key.to_owned(), now_ms()));
+        let _ = host::schedule(BROKER_QUIT_TIMER, BROKER_QUIT_DELAY_MS);
+    }
+
+    /// 延迟到期：若关闭前后有终端页面重新附着，则不结束代理里的智能体。
+    fn flush_broker_quits(&mut self) {
+        for (key, closed_ms) in std::mem::take(&mut self.pending_broker_quits) {
+            let seen = host::storage::get(&broker_seen_key(&key))
+                .ok()
+                .flatten()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+            if seen.saturating_add(1_500) >= closed_ms {
+                continue;
+            }
+            quit_broker_session(&key);
         }
     }
 
@@ -971,6 +1126,67 @@ impl AgentPanel {
     }
 }
 
+/// 标签关闭后延迟清理透明代理会话；期间如有页面重新附着（例如拖动重开）则保留原进程。
+const BROKER_QUIT_TIMER: &str = "broker-quit";
+const BROKER_QUIT_DELAY_MS: u32 = 2_000;
+const BROKER_SEEN_PREFIX: &str = "broker-seen:";
+
+fn broker_seen_key(key: &str) -> String {
+    format!("{BROKER_SEEN_PREFIX}{key}")
+}
+
+/// 每个代理会话固定的短名，避免 Unix socket 路径过长。
+fn broker_session_name(key: &str) -> String {
+    format!("{BROKER_PREFIX}{:08x}", fnv1a(key.as_bytes()) as u32)
+}
+
+/// 透明代理脚本放在插件私有目录（无需额外 fs 授权）。
+fn broker_script_file() -> Option<String> {
+    let dir = host::fs::plugin_dir().ok()?;
+    let separator = if dir.contains('\\') { "\\" } else { "/" };
+    let path = format!("{dir}{separator}{BROKER_SCRIPT_NAME}");
+    host::fs::write_file(&path, BROKER_SCRIPT).ok()?;
+    Some(path)
+}
+
+/// 终端页面和代理脚本共用的诊断日志，避免它无限增长。
+const BROKER_LOG_NAME: &str = "broker.log";
+const BROKER_LOG_LIMIT: usize = 256 * 1024;
+
+/// 追加一行透明度代理诊断：只写插件私有目录，不需要额外 fs 授权。
+fn append_broker_log(text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let Ok(dir) = host::fs::plugin_dir() else {
+        return;
+    };
+    let separator = if dir.contains('\\') { "\\" } else { "/" };
+    let path = format!("{dir}{separator}{}", BROKER_LOG_NAME);
+    let mut log = host::fs::read_file(&path).unwrap_or_default();
+    let line: String = text.chars().take(500).collect();
+    log.push_str(&format!("{} page {}\n", now_ms(), line));
+    if log.len() > BROKER_LOG_LIMIT {
+        let keep: String = log.chars().skip(log.chars().count() / 2).collect();
+        log = keep;
+    }
+    let _ = host::fs::write_file(&path, &log);
+}
+
+/// 结束某个透明代理会话；重复关闭或本来就没有会话时忽略错误。
+fn quit_broker_session(key: &str) {
+    let Some(script) = broker_script_file() else {
+        return;
+    };
+    let command = format!(
+        "python3 {} stop --id {}",
+        shell_quote(&script),
+        shell_quote(&broker_session_name(key))
+    );
+    let _ = run_shell(&command);
+}
+
 /// 在主体编辑器区域打开一个 Web Tab；页面内部恰好创建一个 PTY。
 /// 同一个 key 再次调用只会聚焦原来的窗口，不会创建第二个终端实例。
 fn open_agent_terminal(
@@ -992,6 +1208,8 @@ fn open_agent_terminal(
         shells: shells().iter().map(|s| (*s).to_owned()).collect(),
         quick: enabled_quick_commands(),
         quick_position: load_quick_position(),
+        broker_id: broker_session_name(key),
+        broker_script: broker_script_file().unwrap_or_default(),
     })
     .map_err(|error| Error::Invalid(error.to_string()))?;
     let icon = icon.trim();
@@ -1099,7 +1317,10 @@ fn push_picker_agents(agents: &[Agent]) -> Result<(), Error> {
             })
         })
         .collect();
-    host::post_view_message(PICKER, &json!({ "op": "state", "agents": agents }).to_string())
+    host::post_view_message(
+        PICKER,
+        &json!({ "op": "state", "agents": agents }).to_string(),
+    )
 }
 
 /// 配置对话框的状态回执：两个标签页的数据一起回。
@@ -1526,16 +1747,6 @@ fn parse_args(raw: &str) -> Vec<String> {
     args
 }
 
-/// 命令行文本：给选择列表当说明，也用于退回 shell 时输入。
-fn command_line(program: &str, args: &[String]) -> String {
-    let mut line = shell_quote(program.trim());
-    for arg in args {
-        line.push(' ');
-        line.push_str(&shell_quote(arg));
-    }
-    line
-}
-
 fn shell_quote(token: &str) -> String {
     let safe = !token.is_empty()
         && token
@@ -1877,23 +2088,13 @@ mod tests {
     }
 
     #[test]
-    fn command_lines_are_quoted_for_the_shell() {
-        assert_eq!(
-            command_line("claude", &["--model".into(), "opus".into()]),
-            "claude --model opus"
-        );
-        assert_eq!(
-            command_line("npx", &["@anthropic-ai/claude-code".into()]),
-            "npx @anthropic-ai/claude-code"
-        );
-        assert_eq!(
-            command_line("claude", &["--prompt".into(), "hi there".into()]),
-            "claude --prompt 'hi there'"
-        );
-        assert_eq!(
-            command_line("claude", &["it's".into()]),
-            "claude 'it'\\''s'"
-        );
+    fn broker_session_names_are_stable_and_short() {
+        let name = broker_session_name("agent-123");
+        assert_eq!(name, broker_session_name("agent-123"));
+        assert_ne!(name, broker_session_name("agent-124"));
+        assert!(name.starts_with("antlord2-"));
+        assert!(name.len() <= 24);
+        assert!(name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
     }
 
     #[test]
@@ -2086,10 +2287,9 @@ mod tests {
         let missing_content: Vec<Value> =
             serde_json::from_str(r#"[{"name":"a","content":"  "}]"#).unwrap();
         assert!(parse_quick_commands(&missing_content).is_err());
-        let duplicate: Vec<Value> = serde_json::from_str(
-            r#"[{"name":"a","content":"1"},{"name":"a","content":"2"}]"#,
-        )
-        .unwrap();
+        let duplicate: Vec<Value> =
+            serde_json::from_str(r#"[{"name":"a","content":"1"},{"name":"a","content":"2"}]"#)
+                .unwrap();
         assert!(parse_quick_commands(&duplicate).is_err());
     }
 
@@ -2126,9 +2326,7 @@ mod tests {
         );
         // Linux 的 text/uri-list：file:// URI 需要解码。
         assert_eq!(
-            parse_clipboard_paths(
-                "file:///home/me/a%20b.txt\r\nfile://localhost/tmp/c.txt\r\n"
-            ),
+            parse_clipboard_paths("file:///home/me/a%20b.txt\r\nfile://localhost/tmp/c.txt\r\n"),
             vec!["/home/me/a b.txt".to_owned(), "/tmp/c.txt".to_owned()]
         );
         // 重复项只留一个，空输出就是没有文件。
@@ -2201,6 +2399,9 @@ mod host_tests {
             serde_json::from_str(tab.params.as_deref().unwrap()).unwrap();
         assert_eq!(params.program, "claude");
         assert_eq!(params.args, vec!["--dangerously-skip-permissions"]);
+        assert_eq!(params.broker_id, broker_session_name(&sessions[0].key));
+        assert!(params.broker_id.starts_with("antlord2-"));
+        assert!(params.broker_script.ends_with("pty-broker.py"));
         assert_eq!(tab.title, "新会话");
         assert_eq!(tab.icon.as_deref(), Some("icons/claude.svg"));
         assert!(tab.focus);
@@ -2232,7 +2433,10 @@ mod host_tests {
 
         // 定时器再次通过 open_web_tab 聚焦同一个 key，页面不需要用户点击终端。
         panel.handle_events(&[Event::Timer(FOCUS_TIMER.to_owned())], &ctx);
-        assert!(mock.web_tabs().contains_key(&(WEB_TAB_ID.to_owned(), session.key)));
+        assert!(
+            mock.web_tabs()
+                .contains_key(&(WEB_TAB_ID.to_owned(), session.key))
+        );
     }
 
     #[test]
@@ -2270,6 +2474,170 @@ mod host_tests {
         assert!(!mock.timers().contains_key(PROBE_TIMER));
         assert!(stored_sessions(&mock)[0].running);
         assert_eq!(mock.web_tabs().len(), 1);
+    }
+
+    #[test]
+    fn a_reloaded_terminal_bootstraps_with_the_original_session_id() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel
+            .launch(
+                &Agent {
+                    id: "a1".to_owned(),
+                    name: "Claude Code".to_owned(),
+                    command: "claude".to_owned(),
+                    args: "--dangerously-skip-permissions".to_owned(),
+                    icon: String::new(),
+                },
+                &ctx,
+            )
+            .unwrap();
+        let mut session = stored_sessions(&mock)[0].clone();
+        session.sid = "session-123".to_owned();
+        save_sessions(&ctx, &[session.clone()]).unwrap();
+
+        // 页面迁移到另一个窗口后重新挂载，请求插件重新给出启动参数。
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_message(
+                    session.key.clone(),
+                    json!({
+                        "op": "terminal-bootstrap",
+                        "program": "claude",
+                        "args": ["--dangerously-skip-permissions"]
+                    })
+                    .to_string(),
+                ),
+                &ctx,
+            )
+            .unwrap();
+
+        let launch = mock
+            .tab_messages()
+            .iter()
+            .rev()
+            .find_map(|(_, key, text)| {
+                (key == &session.key)
+                    .then(|| serde_json::from_str::<Value>(text).ok())
+                    .flatten()
+            })
+            .expect("terminal-launch reply");
+        assert_eq!(launch["op"], "terminal-launch");
+        assert_eq!(launch["program"], "claude");
+        assert_eq!(launch["args"], json!(["--resume", "session-123"]));
+        assert_eq!(launch["broker_id"], broker_session_name(&session.key));
+        assert!(
+            launch["broker_script"]
+                .as_str()
+                .unwrap_or_default()
+                .ends_with("pty-broker.py")
+        );
+    }
+
+    #[test]
+    fn closing_a_terminal_tab_stops_its_broker_session() {
+        let mock =
+            MockHost::install().with_capabilities(&["storage", "project.read", "process:zsh"]);
+        mock.on_process("zsh", |_args, _stdin| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        });
+        config(&mock);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel
+            .launch(
+                &Agent {
+                    id: "a1".to_owned(),
+                    name: "Claude Code".to_owned(),
+                    command: "claude".to_owned(),
+                    args: String::new(),
+                    icon: String::new(),
+                },
+                &ctx,
+            )
+            .unwrap();
+        let session = stored_sessions(&mock)[0].clone();
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_closed(session.key.clone()),
+                &ctx,
+            )
+            .unwrap();
+        // 关闭后先延迟清理，避免拖动/探活重开时误杀代理里的智能体。
+        assert!(mock.timers().contains_key(BROKER_QUIT_TIMER));
+        assert!(
+            mock.process_runs().iter().all(|run| !run
+                .args
+                .iter()
+                .any(|arg| arg.contains("pty-broker.py stop"))),
+            "runs: {:?}",
+            mock.process_runs()
+        );
+        panel.handle_events(&[Event::Timer(BROKER_QUIT_TIMER.to_owned())], &ctx);
+        let name = broker_session_name(&session.key);
+        assert!(mock.process_runs().iter().any(|run| {
+            run.program == "zsh"
+                && run.args.len() == 2
+                && run.args[0] == "-c"
+                && run.args[1].contains("pty-broker.py stop")
+                && run.args[1].contains(&name)
+        }));
+    }
+
+    #[test]
+    fn a_reattached_terminal_cancels_the_pending_broker_cleanup() {
+        let mock =
+            MockHost::install().with_capabilities(&["storage", "project.read", "process:zsh"]);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel
+            .launch(
+                &Agent {
+                    id: "a1".to_owned(),
+                    name: "Claude Code".to_owned(),
+                    command: "claude".to_owned(),
+                    args: String::new(),
+                    icon: String::new(),
+                },
+                &ctx,
+            )
+            .unwrap();
+        let session = stored_sessions(&mock)[0].clone();
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_closed(session.key.clone()),
+                &ctx,
+            )
+            .unwrap();
+        assert!(mock.timers().contains_key(BROKER_QUIT_TIMER));
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_message(
+                    session.key.clone(),
+                    json!({ "op": "terminal-bootstrap", "program": "claude", "args": [] })
+                        .to_string(),
+                ),
+                &ctx,
+            )
+            .unwrap();
+        panel.handle_events(&[Event::Timer(BROKER_QUIT_TIMER.to_owned())], &ctx);
+        assert!(
+            mock.process_runs().iter().all(|run| !run
+                .args
+                .iter()
+                .any(|arg| arg.contains("pty-broker.py stop"))),
+            "runs: {:?}",
+            mock.process_runs()
+        );
     }
 
     #[test]
@@ -2721,7 +3089,10 @@ mod host_tests {
             .unwrap();
         let saved: Vec<QuickCommand> = serde_json::from_str(&mock.storage()[QUICK_KEY]).unwrap();
         assert_eq!(
-            saved.iter().map(|command| command.id.as_str()).collect::<Vec<_>>(),
+            saved
+                .iter()
+                .map(|command| command.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["q2", "q1"]
         );
     }
@@ -2836,7 +3207,10 @@ mod host_tests {
             .expect("image-path 回执");
         let path = reply["path"].as_str().unwrap();
         // 落在插件私有目录，不需要任何 fs.* 授权。
-        assert_eq!(path.rsplit_once('/').unwrap().0, "/openidea/plugin-data/mock/files");
+        assert_eq!(
+            path.rsplit_once('/').unwrap().0,
+            "/openidea/plugin-data/mock/files"
+        );
         assert!(path.ends_with(".png"), "{path}");
         let saved = host::fs::read_bytes(path).unwrap();
         assert_eq!(saved, decode_base64(PNG_BASE64).unwrap());
@@ -3002,9 +3376,7 @@ mod host_tests {
         panel
             .handle(
                 VIEW,
-                ViewEvent::Message(
-                    json!({ "op": "remove", "id": session.id }).to_string(),
-                ),
+                ViewEvent::Message(json!({ "op": "remove", "id": session.id }).to_string()),
                 &ctx,
             )
             .unwrap();

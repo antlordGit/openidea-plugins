@@ -295,7 +295,8 @@
 <script src="./addon-fit.js"></script>
 <script>
 (() => {
-  const state = { params: null, terminal: null, fit: null, sid: "main", shellIndex: -1, fallback: false, ended: false, ptyStarted: false, title: "" };
+  const state = { params: null, terminal: null, fit: null, sid: "main", shellIndex: -1, fallback: false, ended: false, ptyStarted: false, launchStarted: false, title: "", brokerId: "", brokerScript: "", launchPhase: "", launchProgram: "", launchArgs: [], launchRoute: "direct", shellScript: "", brokerRetries: 0 };
+  const IS_WINDOWS = /Win/i.test((navigator && (navigator.platform || navigator.userAgent)) || "");
   const quickEl = document.getElementById("quick");
   const tipEl = document.getElementById("tip");
   const historyToggleEl = document.getElementById("history-toggle");
@@ -315,6 +316,12 @@
     state.terminal.writeln("\r\n[智能体终端错误] " + text);
   };
   const post = (message) => window.openidea.postMessage(JSON.stringify(message));
+  // 宿主拒绝权限时只回一句 "xxx capability not granted"，不告诉用户该授权哪个。
+  // 补一句可直接照做的提示，避免只看到一串英文而不知道该改哪里。
+  const withCapabilityHint = (text) => {
+    if (!/capability not granted/i.test(text)) return text;
+    return text + "（请在 设置 › 插件 › antlord-agents 的权限里授权 zsh 或 bash 后重试）";
+  };
   // 标题只用于标签页标题；改名在侧边栏双击会话标题完成。
   const setTitle = (text) => {
     const value = String(text || "").trim() || "新会话";
@@ -328,6 +335,7 @@
     return { cols, rows };
   };
   const spawn = (program, args, sid) => {
+    state.launchStarted = true;
     state.sid = sid;
     const { cols, rows } = dimensions();
     post({ op: "pty-spawn", sessionId: sid, program, args, env: {}, cols, rows });
@@ -337,29 +345,91 @@
     return "'" + String(token).replaceAll("'", "'\''") + "'";
   };
   const commandLine = (program, args) => [program, ...args].map(shellQuote).join(" ");
-  const startShellFallback = () => {
-    if (state.fallback || !state.params || !Array.isArray(state.params.shells)) return false;
+  const brokerUsable = () => !!state.brokerId && !!state.brokerScript && !IS_WINDOWS;
+  // 代理只依赖本机 python3；PATH 里没有时依次试常见位置。
+  // 全部失败也要在终端里说清楚，不能静默退回去直接启动智能体。
+  const PYTHONS = ["python3", "/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"];
+  const brokerLine = () => {
+    const script = shellQuote(state.brokerScript);
+    const id = shellQuote(state.brokerId);
+    const program = shellQuote(state.launchProgram);
+    const jsonArgs = shellQuote(JSON.stringify(state.launchArgs));
+    const tail = " client --id " + id + " --program " + program + " --args-json " + jsonArgs +
+      " --cols " + dimensions().cols + " --rows " + dimensions().rows;
+    const tries = PYTHONS.map((item) => "command -v " + item + " >/dev/null 2>&1 && exec " + item + " " + script + tail);
+    return tries.join("; ") + "; echo 'broker: 没有找到 python3，无法启动透明代理' >&2; exit 4";
+  };
+  const startDirect = () => {
+    state.launchPhase = "direct";
+    spawn(state.launchProgram, state.launchArgs, "main");
+  };
+  const startBroker = () => {
+    state.launchPhase = "broker";
+    spawn("zsh", ["-c", brokerLine()], "main");
+  };
+  const startLaunch = () => {
+    if (brokerUsable()) {
+      state.launchRoute = "broker";
+      startBroker();
+    } else {
+      state.launchRoute = "direct";
+      startDirect();
+    }
+  };
+  const shellScriptLine = (includeBroker) => {
+    const plain = commandLine(state.launchProgram, state.launchArgs);
+    if (!includeBroker || !brokerUsable()) return plain;
+    return brokerLine();
+  };
+  const spawnNextShell = () => {
+    const shells = state.params && Array.isArray(state.params.shells) ? state.params.shells : [];
+    while (state.shellIndex < shells.length) {
+      const shell = shells[state.shellIndex];
+      if (shell) {
+        state.launchPhase = "shell";
+        spawn(shell, [], "shell");
+        post({ op: "pty-input", sessionId: "shell", data: state.shellScript + "\r" });
+        return true;
+      }
+      state.shellIndex += 1;
+    }
+    return false;
+  };
+  const startShellFallback = (includeBroker) => {
+    if (state.fallback) return false;
     state.fallback = true;
     state.shellIndex = 0;
-    const shell = state.params.shells[state.shellIndex];
-    if (!shell) return false;
-    spawn(shell, [], "shell");
-    post({ op: "pty-input", sessionId: "shell", data: commandLine(state.params.program, state.params.args || []) + "\r" });
-    return true;
+    state.shellScript = shellScriptLine(includeBroker);
+    return spawnNextShell();
+  };
+  // 把页面这一侧的尝试写进插件的 broker.log：终端页面没有控制台，
+  // 出问题时只能靠磁盘日志定位是哪一步断掉的。
+  const reportLog = (text) => post({ op: "terminal-log", text: String(text || "") });
+  // 透明代理建链失败时先重试一次（宿主重建 WebView 会断开旧连接），
+  // 仍然失败就报真实原因。绝不改为直接启动智能体：清单只授权了 shell，
+  // 直接启动会被宿主拒绝，而且会绕过代理把同一个会话重复拉起。
+  const brokerFailed = (reason) => {
+    state.brokerRetries += 1;
+    reportLog("broker attempt " + state.brokerRetries + " failed: " + reason);
+    if (state.brokerRetries <= 1) {
+      // 重试会收到服务端缓冲的整段输出，先清屏避免重复显示。
+      if (state.terminal) state.terminal.reset();
+      state.ptyStarted = false;
+      state.ended = false;
+      startBroker();
+      return true;
+    }
+    setStatus(reason, true);
+    finish(null);
+    return false;
   };
   const finish = (code) => {
     if (state.ended) return;
     state.ended = true;
     post({ op: "session-exit", exitCode: code });
   };
-  const stopForPageClose = () => {
-    if (state.ended) return;
-    state.ended = true;
-    // 宿主在 Web Tab 卸载/关闭时会自动杀掉该 frame 的 PTY，无需手动 pty-kill。
-    // 这里只补发一次 session-exit，作为 tab-closed 事件未送达时的兜底，
-    // 让会话列表能立即从“运行中”切到“已停止”。
-    post({ op: "session-exit", exitCode: null });
-  };
+  // 页面可能因为标签跨窗口迁移而触发 pagehide；它不等于用户关闭了会话。
+  // 真正的关闭由 PTY 退出或宿主的 tab-closed 事件负责，不能在这里发送 session-exit。
   const handleHostMessage = (raw) => {
     let message;
     try { message = JSON.parse(raw); } catch (_) { return; }
@@ -375,6 +445,20 @@
       // 宿主用它判断“会话记录还在，但 Web Tab/PTY 是否真的还活着”。
       // 页面刚挂载但 PTY 尚未真正产出数据时不回应，避免把空白页误判成运行中。
       if (state.ptyStarted && !state.ended) post({ op: "terminal-pong" });
+      return;
+    }
+    if (message && message.op === "terminal-launch") {
+      // 页面跨窗口迁移后可能重新挂载；插件返回的参数优先使用原智能体会话的恢复参数。
+      if (!state.launchStarted && state.params && typeof message.program === "string" && message.program.trim()) {
+        if (typeof message.broker_id === "string") state.brokerId = message.broker_id;
+        if (typeof message.broker_script === "string") state.brokerScript = message.broker_script;
+        const args = Array.isArray(message.args) ? message.args.filter((item) => typeof item === "string") : [];
+        state.params.program = message.program;
+        state.params.args = args;
+        state.launchProgram = message.program;
+        state.launchArgs = args;
+        startLaunch();
+      }
       return;
     }
     if (message && message.op === "input" && typeof message.data === "string" && !state.ended) {
@@ -456,21 +540,43 @@
         // 只有 PTY 真正产出过数据才报告 ready，空白 Web Tab 不会误清探活定时器。
         post({ op: "terminal-ready" });
       }
+      if (state.launchPhase === "broker" || state.launchPhase === "direct" || state.launchPhase === "shell") {
+        state.launchPhase = "running";
+      }
       state.terminal.write(message.data || "");
       if (Number.isSafeInteger(message.sequence)) post({ op: "pty-ack", sessionId: state.sid, sequence: message.sequence });
     } else if (message.op === "pty-exit" && message.sessionId === state.sid) {
+      if (state.launchPhase === "broker" && !state.ptyStarted) {
+        // 代理在产出任何数据前就结束：可能是宿主刚重建页面断开了旧连接，先重试一次。
+        brokerFailed("透明代理未能附着到智能体会话（退出码 " + message.exitCode + "）。");
+        return;
+      }
       finish(message.exitCode);
     } else if (message.op === "pty-error" && message.sessionId === state.sid) {
-      const error = String(message.error || "PTY 启动失败");
-      if (state.sid === "main" && startShellFallback()) return;
-      if (state.sid === "shell" && state.params && Array.isArray(state.params.shells)) {
+      const error = withCapabilityHint(String(message.error || "PTY 启动失败"));
+      if (state.launchPhase === "broker") {
+        // zsh 被拒时，换其他已授权 shell 承载同一个透明代理；
+        // 都不可用就报真实原因，不再退回直接启动智能体。
+        if (startShellFallback(true)) return;
+        brokerFailed(error);
+        return;
+      }
+      if (state.launchPhase === "shell") {
         state.shellIndex += 1;
-        const shell = state.params.shells[state.shellIndex];
-        if (shell) {
-          spawn(shell, [], "shell");
-          post({ op: "pty-input", sessionId: "shell", data: commandLine(state.params.program, state.params.args || []) + "\r" });
+        if (spawnNextShell()) return;
+        if (state.launchRoute === "broker") {
+          brokerFailed(error);
           return;
         }
+        setStatus(error, true);
+        finish(null);
+        return;
+      }
+      if (state.launchPhase === "direct") {
+        if (state.launchRoute === "direct" && startShellFallback(false)) return;
+        setStatus(error, true);
+        finish(null);
+        return;
       }
       setStatus(error, true);
       finish(null);
@@ -1086,7 +1192,6 @@
     });
   }
   window.addEventListener("resize", fitAndResize);
-  window.addEventListener("pagehide", stopForPageClose);
   // 切回这个终端标签时重新拉一次快捷指令，配置改过后不用重开会话；同时把焦点交还终端。
   window.addEventListener("focus", () => {
     if (state.ended) return;
@@ -1131,7 +1236,15 @@
     // 恢复这个会话之前发过的命令历史。
     post({ op: "history-load" });
     if (!state.params.program) { setStatus("缺少启动命令", true); return; }
-    spawn(state.params.program, Array.isArray(state.params.args) ? state.params.args : [], "main");
+    state.brokerId = typeof state.params.broker_id === "string" ? state.params.broker_id : "";
+    state.brokerScript = typeof state.params.broker_script === "string" ? state.params.broker_script : "";
+    // 不直接按页面缓存参数启动：跨窗口迁移可能重建 iframe，先让插件按会话 key
+    // 选择原智能体的恢复参数，避免把迁移误变成一个新会话。
+    post({
+      op: "terminal-bootstrap",
+      program: state.params.program,
+      args: Array.isArray(state.params.args) ? state.params.args : [],
+    });
     // 参数是异步拿到的，等这一轮结束后再确认一次焦点；宿主稍后可能把焦点放回外层容器，再补一次。
     window.setTimeout(focusTerminal, 0);
     window.setTimeout(focusTerminal, 80);

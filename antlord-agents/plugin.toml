@@ -1,6 +1,6 @@
 id = "antlord.agent-panel"
 name = "antlord-agents"
-version = "0.1.3"
+version = "0.1.4"
 description = "侧边栏antlord-agents：为 Claude Code 等 CLI 智能体配置名称、命令和参数，一键打开终端启动，并按项目隔离管理会话；终端里还能放一条条可拖动排序的快捷指令。"
 # 插件自己的图标（设置 › 插件、市场里显示）。
 icon = "icons/plugin.svg"
@@ -18,29 +18,11 @@ required = ["storage", "project.read"]
 optional = [
   # 终端页把全局搜索等 IDE 快捷键转给宿主执行（host::execute_command）。
   "ide.commands",
-  "process:claude",
-  "process:codex",
-  "process:codebuddy",
-  "process:gemini",
-  "process:qwen",
-  "process:opencode",
-  "process:cursor-agent",
-  "process:aider",
-  "process:copilot",
-  "process:kimi",
-  "process:goose",
-  "process:auggie",
-  "process:amp",
-  "process:droid",
-  "process:crush",
-  "process:npx",
-  "process:node",
-  "process:bun",
-  "process:uvx",
+  # 内置会话恢复识别的智能体；其他自定义命令可经已授权的 shell 或透明代理启动。
+  # shell 退路（同时用于读取智能体会话 id / 标题和剪贴板文件路径）。
   "process:zsh",
   "process:bash",
   "process:sh",
-  "process:fish",
   "process:pwsh",
   "process:powershell",
 ]
