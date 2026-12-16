@@ -26,8 +26,32 @@ const AGENTS_KEY: &str = "agents";
 const QUICK_KEY: &str = "quick-commands";
 /// 快捷指令浮层拖到哪儿，所有终端页面共用同一个位置。
 const QUICK_POSITION_KEY: &str = "quick-position";
+/// 每个会话的命令历史（存用户发过的命令文本，终端关闭重开后恢复）。
+const HISTORY_PREFIX: &str = "history:";
+/// 每个会话最多保留多少条命令历史。
+const HISTORY_LIMIT: usize = 500;
 /// 终端里粘贴图片时，图片先写进插件私有目录（不需要 fs.* 授权），再把路径输入终端。
 const MAX_PASTED_IMAGE_BYTES: usize = 8 << 20;
+/// macOS：用 JXA 读 NSPasteboard，能拿到全部被复制的文件 URL。
+/// AppleScript 的 `the clipboard as furl` 只拿第一个文件、`as list` 拿到的又是文件名字符串，
+/// 多选会漏；NSPasteboard 才是唯一可靠的来源。非文件剪贴板返回空。
+const MAC_CLIPBOARD_PATHS: &str = r#"osascript -l JavaScript -e 'ObjC.import("AppKit");
+const pb = $.NSPasteboard.generalPasteboard;
+const urls = pb.readObjectsForClassesOptions($([$.NSURL]), $({}));
+const out = [];
+if (urls) {
+  for (let i = 0; i < urls.count; i++) {
+    const url = urls.objectAtIndex(i);
+    if (url.isFileURL) out.push(ObjC.unwrap(url.path));
+  }
+}
+out.join("\n");' 2>/dev/null"#;
+/// Windows：读资源管理器复制的文件列表，-STA 是访问剪贴板的要求。
+const WINDOWS_CLIPBOARD_PATHS: &str =
+    r#"powershell -NoProfile -STA -Command "Get-Clipboard -Format FileDropList | ForEach-Object { $_.FullName }""#;
+/// Linux：freedesktop 剪贴板的 text/uri-list（X11 / Wayland 各一条命令）。
+const X11_CLIPBOARD_PATHS: &str = "xclip -selection clipboard -t text/uri-list -o 2>/dev/null";
+const WAYLAND_CLIPBOARD_PATHS: &str = "wl-paste --type text/uri-list 2>/dev/null";
 const SESSIONS_PREFIX: &str = "sessions:";
 /// 新会话的标题；主体区域标签页只显示这个纯标题。
 const NEW_TITLE: &str = "新会话";
@@ -35,6 +59,12 @@ const NEW_TITLE: &str = "新会话";
 const WEB_TAB_ID: &str = "agent-terminal";
 /// 监听运行中终端的定时器 id。
 const WATCH_TIMER: &str = "watch";
+/// 等 Web Tab / 选择对话框完成切换后，再次激活终端标签，确保宿主键盘焦点落到终端。
+const FOCUS_TIMER: &str = "focus-terminal";
+/// 探测运行中会话的 Web Tab 是否仍然存活。
+const PROBE_TIMER: &str = "probe-terminal";
+/// 给新挂载的智能体进程留出启动并输出首屏的时间，再判定探活失败。
+const PROBE_DELAY_MS: u32 = 1_500;
 /// claude 把 `/rename` 的结果写在 <slug>/<会话 id>/custom-title.json。
 const CLAUDE_TITLE: &str = "sed -n 's/.*\"customTitle\"[^\"]*\"\\([^\"]*\\)\".*/\\1/p' ~/.claude/projects/{slug}/{sid}/custom-title.json 2>/dev/null | head -1";
 /// codebuddy 是同源的格式，只是目录不同。
@@ -186,6 +216,10 @@ struct Session {
 #[derive(Default)]
 pub struct AgentPanel {
     last_sync_ms: u64,
+    /// 待延迟聚焦的 Web Tab key；新建/重开会话时写入，定时器触发后清空。
+    pending_focus_key: Option<String>,
+    /// 正在等待终端 pong 的会话 key；收到回应就不重启，超时才按停止会话恢复。
+    pending_probe_key: Option<String>,
 }
 
 impl Plugin for AgentPanel {
@@ -222,6 +256,10 @@ impl Plugin for AgentPanel {
                         push_sessions(ctx);
                     }
                     watch_running_sessions(ctx);
+                } else if id == FOCUS_TIMER {
+                    self.refocus_pending_terminal(ctx);
+                } else if id == PROBE_TIMER {
+                    self.recover_unresponsive_terminal(ctx);
                 }
                 continue;
             }
@@ -368,6 +406,13 @@ impl Views for AgentPanel {
                                     watch_running_sessions(ctx);
                                 }
                             }
+                            // 运行中的页面回应探活：确认终端还活着，不走恢复/--resume。
+                            Some("terminal-pong") | Some("terminal-ready") => {
+                                if self.pending_probe_key.as_deref() == Some(message.key.as_str()) {
+                                    self.pending_probe_key = None;
+                                    host::cancel_schedule(PROBE_TIMER);
+                                }
+                            }
                             Some("rename") => {
                                 if let Some(title) = value["title"].as_str() {
                                     self.rename_by_key(&message.key, title, ctx)?;
@@ -392,6 +437,34 @@ impl Views for AgentPanel {
                                     left: value["left"].as_f64().unwrap_or_default(),
                                     top: value["top"].as_f64().unwrap_or_default(),
                                 })?;
+                            }
+                            // 粘贴文件：复制文件时浏览器拿不到真实路径，由插件问系统剪贴板。
+                            Some("paste-files") => {
+                                let paths = clipboard_file_paths();
+                                let reply = json!({ "op": "file-paths", "paths": paths });
+                                let _ = host::post_tab_message(
+                                    WEB_TAB_ID,
+                                    &message.key,
+                                    &reply.to_string(),
+                                );
+                            }
+                            // 终端页面打开时恢复这个会话之前发过的命令。
+                            Some("history-load") => {
+                                let reply = json!({
+                                    "op": "history-data",
+                                    "entries": load_history(&message.key),
+                                });
+                                let _ = host::post_tab_message(
+                                    WEB_TAB_ID,
+                                    &message.key,
+                                    &reply.to_string(),
+                                );
+                            }
+                            // 用户执行一条命令后追加进这个会话的历史。
+                            Some("history-append") => {
+                                if let Some(text) = value["text"].as_str() {
+                                    append_history(&message.key, text)?;
+                                }
                             }
                             // 粘贴图片：落盘后把路径回给终端页面，由它输入到 PTY。
                             Some("paste-image") => {
@@ -429,6 +502,52 @@ impl Views for AgentPanel {
 }
 
 impl AgentPanel {
+    /// 安排一次延迟聚焦：宿主需要先完成对话框关闭、标签激活和 iframe 挂载，
+    /// 立即发 focus 往往会落在外层编辑器容器上。
+    fn schedule_terminal_focus(&mut self, key: &str) {
+        self.pending_focus_key = Some(key.to_owned());
+        let _ = host::schedule(FOCUS_TIMER, 250);
+    }
+
+    /// 定时器触发后用同一个 Web Tab key 重新打开/聚焦终端。
+    /// open_web_tab 的 focus=true 会走编辑器原生激活路径，比 iframe 内自行 focus 可靠。
+    fn refocus_pending_terminal(&mut self, ctx: &Invocation) {
+        let Some(key) = self.pending_focus_key.take() else {
+            return;
+        };
+        let Some(session) = load_sessions(ctx).into_iter().find(|session| session.key == key) else {
+            return;
+        };
+        let args = parse_args(&session.args);
+        let icon = effective_session_icon(&session, &load_agents());
+        if open_agent_terminal(&session.key, &session_tab_title(&session), &session.command, &args, &icon).is_ok() {
+            let _ = host::post_tab_message(WEB_TAB_ID, &session.key, r#"{"op":"focus"}"#);
+        }
+    }
+
+    /// 检查运行中的 Web Tab：页面在超时前没有回应，说明系统可能只留下了会话记录，
+    /// 终端页面/PTY 已经被系统关掉；按“已停止会话”的恢复路径重开并恢复原智能体会话。
+    fn recover_unresponsive_terminal(&mut self, ctx: &Invocation) {
+        let Some(key) = self.pending_probe_key.take() else {
+            return;
+        };
+        let mut sessions = load_sessions(ctx);
+        let Some(index) = sessions.iter().position(|session| session.key == key) else {
+            return;
+        };
+        if !sessions[index].running {
+            return;
+        }
+        // 先标成已停止，再复用 focus_session 的恢复逻辑：有 sid 时会带 --resume / resume。
+        sessions[index].running = false;
+        let id = sessions[index].id.clone();
+        if save_sessions(ctx, &sessions).is_err() {
+            return;
+        }
+        let _ = host::close_web_tab(WEB_TAB_ID, &key);
+        let _ = self.focus_session(&id, ctx);
+    }
+
     /// + 号：打开带图标的智能体选择对话框。
     fn pick_agent(&mut self, _ctx: &Invocation) -> Result<(), Error> {
         let agents = load_agents();
@@ -474,6 +593,9 @@ impl AgentPanel {
         let id = new_id();
         let key = format!("agent-{id}");
         let op = open_agent_terminal(&key, NEW_TITLE, &agent.command, &args, &agent.icon)?;
+        // 页面刚创建时还没监听消息，这里先发一次；页面 boot 时也会自己聚焦。
+        let _ = host::post_tab_message(WEB_TAB_ID, &key, r#"{"op":"focus"}"#);
+        self.schedule_terminal_focus(&key);
 
         let mut sessions = load_sessions(ctx);
         sessions.push(Session {
@@ -547,6 +669,15 @@ impl AgentPanel {
         let configured_agents = load_agents();
         let icon = effective_session_icon(&session, &configured_agents);
         let op = open_agent_terminal(&session.key, &tab, &session.command, &args, &icon)?;
+        // 标签已存在时宿主只会聚焦它，这里让终端页面把键盘焦点交给终端。
+        let _ = host::post_tab_message(WEB_TAB_ID, &session.key, r#"{"op":"focus"}"#);
+        self.schedule_terminal_focus(&session.key);
+        if session.running {
+            // 运行中的会话只探活，不改变启动参数；只有收不到 pong 才会进入恢复流程。
+            self.pending_probe_key = Some(session.key.clone());
+            let _ = host::schedule(PROBE_TIMER, PROBE_DELAY_MS);
+            let _ = host::post_tab_message(WEB_TAB_ID, &session.key, r#"{"op":"terminal-ping"}"#);
+        }
         if !session.running || session.op != op || fresh_start || sid_changed {
             sessions[index].running = true;
             sessions[index].op = op;
@@ -557,18 +688,25 @@ impl AgentPanel {
         Ok(())
     }
 
-    /// 按 Web Tab 的 key 找到会话并改名（终端页双击标题触发）。
+    /// 按 Web Tab 的 key 找到会话并改名。用户是在终端里敲的 `/rename 新标题`，
+    /// 所以只同步窗口标题和会话列表，不再把 `/rename` 反向输入给终端（避免重复执行）。
     fn rename_by_key(&mut self, key: &str, title: &str, ctx: &Invocation) -> Result<(), Error> {
         let sessions = load_sessions(ctx);
         let Some(session) = sessions.iter().find(|session| session.key == key) else {
             return Ok(());
         };
         let id = session.id.clone();
-        self.rename_session(&id, title, ctx)
+        self.rename_session(&id, title, ctx, false)
     }
 
-    /// 改标题：存下来，并在它正在运行的终端里执行 `/rename 新标题`，让智能体自己也改名。
-    fn rename_session(&mut self, id: &str, title: &str, ctx: &Invocation) -> Result<(), Error> {
+    /// 改标题：存下来；`notify_agent` 为真时再在运行中的终端里执行 `/rename 新标题`。
+    fn rename_session(
+        &mut self,
+        id: &str,
+        title: &str,
+        ctx: &Invocation,
+        notify_agent: bool,
+    ) -> Result<(), Error> {
         let Some(title) = clean_title(title) else {
             return Ok(());
         };
@@ -596,7 +734,7 @@ impl AgentPanel {
             &json!({ "op": "title", "title": tab_title }).to_string(),
         );
         save_sessions(ctx, &sessions)?;
-        if sessions[index].running {
+        if notify_agent && sessions[index].running {
             // Web Tab 页面转发到它唯一拥有的 PTY。
             let message =
                 json!({ "op": "input", "data": format!("/rename {title}\r") }).to_string();
@@ -641,6 +779,9 @@ impl AgentPanel {
             return Ok(());
         }
         self.queue_terminal_closes(&targets);
+        for session in &targets {
+            clear_history(&session.key);
+        }
         let kept: Vec<Session> = sessions
             .into_iter()
             .filter(|session| !ids.iter().any(|id| id == &session.id))
@@ -670,6 +811,9 @@ impl AgentPanel {
             return Ok(());
         }
         self.queue_terminal_closes(&sessions);
+        for session in &sessions {
+            clear_history(&session.key);
+        }
         save_sessions(ctx, &[])?;
         push_sessions(ctx);
         Ok(())
@@ -699,6 +843,7 @@ impl AgentPanel {
 
         // 无论运行中还是已停止，都关闭对应的 Web Tab：已停止的会话也可能留着页面在后台。
         self.queue_terminal_closes(std::slice::from_ref(&session));
+        clear_history(&session.key);
         sessions.remove(index);
         save_sessions(ctx, &sessions)?;
         push_sessions(ctx);
@@ -728,7 +873,7 @@ impl AgentPanel {
             "clearAll" => self.clear_sessions(ctx),
             "rename" => {
                 let title = message["title"].as_str().unwrap_or_default();
-                self.rename_session(id, title, ctx)
+                self.rename_session(id, title, ctx, true)
             }
             "sync" => {
                 // 面板定时来核对：终端是否还活着、终端里是否 /rename 过。
@@ -1036,6 +1181,39 @@ fn save_quick_commands(commands: &[QuickCommand]) -> Result<(), Error> {
     host::storage::set(QUICK_KEY, &raw)
 }
 
+fn history_key(tab_key: &str) -> String {
+    format!("{HISTORY_PREFIX}{tab_key}")
+}
+
+fn load_history(tab_key: &str) -> Vec<String> {
+    host::storage::get(&history_key(tab_key))
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn append_history(tab_key: &str, text: &str) -> Result<(), Error> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(());
+    }
+    let mut entries = load_history(tab_key);
+    // 连续两条一样（比如重复执行同一条命令）也保留，和终端历史一致。
+    entries.push(text.to_owned());
+    let excess = entries.len().saturating_sub(HISTORY_LIMIT);
+    if excess > 0 {
+        entries.drain(0..excess);
+    }
+    let raw = serde_json::to_string(&entries).map_err(|error| Error::Invalid(error.to_string()))?;
+    host::storage::set(&history_key(tab_key), &raw)
+}
+
+/// 会话被删掉时顺手清掉它的命令历史，避免存储里残留。
+fn clear_history(tab_key: &str) {
+    let _ = host::storage::delete(&history_key(tab_key));
+}
+
 fn load_quick_position() -> Option<QuickPosition> {
     host::storage::get(QUICK_POSITION_KEY)
         .ok()
@@ -1125,6 +1303,76 @@ fn reorder_quick_commands(ids: &[String]) -> Result<(), Error> {
     }
     ordered.append(&mut commands);
     save_quick_commands(&ordered)
+}
+
+/// 读出系统剪贴板里被复制文件的绝对路径（支持多选）。
+/// 浏览器出于安全限制拿不到复制文件的真实路径，只能借已授权的 shell 问操作系统。
+fn clipboard_file_paths() -> Vec<String> {
+    let dir = host::fs::plugin_dir().unwrap_or_default();
+    let windows = dir.contains('\\') || dir.as_bytes().get(1) == Some(&b':');
+    let commands: Vec<&str> = if windows {
+        vec![WINDOWS_CLIPBOARD_PATHS]
+    } else {
+        vec![
+            MAC_CLIPBOARD_PATHS,
+            X11_CLIPBOARD_PATHS,
+            WAYLAND_CLIPBOARD_PATHS,
+        ]
+    };
+    for command in commands {
+        let Some(output) = run_shell(command) else {
+            continue;
+        };
+        let paths = parse_clipboard_paths(&output);
+        if !paths.is_empty() {
+            return paths;
+        }
+    }
+    Vec::new()
+}
+
+/// 把剪贴板命令的输出解析成路径列表：一行一个，去掉空行和重复项，
+/// 兼容 file:// URI（Linux 的 text/uri-list 用 URI 表示文件）。
+fn parse_clipboard_paths(output: &str) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    for line in output.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let path = match line.strip_prefix("file://") {
+            Some(rest) => {
+                let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+                percent_decode(rest)
+            }
+            None => line.to_owned(),
+        };
+        if !path.is_empty() && !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+/// 解开 URI 里的 %XX 转义（file:///a%20b → /a b）。
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[index + 1..index + 3])
+            && let Ok(value) = u8::from_str_radix(hex, 16)
+        {
+            out.push(value);
+            index += 3;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// 终端里粘贴的图片：解码 base64，按图片真实格式写进插件私有目录，返回绝对路径。
@@ -1870,6 +2118,29 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_paths_parse_one_per_line_and_unwrap_file_uris() {
+        // macOS / Windows：一行一个绝对路径，空行和 CRLF 被清理。
+        assert_eq!(
+            parse_clipboard_paths(" /tmp/a.txt \r\n\n/tmp/b c.txt\n"),
+            vec!["/tmp/a.txt".to_owned(), "/tmp/b c.txt".to_owned()]
+        );
+        // Linux 的 text/uri-list：file:// URI 需要解码。
+        assert_eq!(
+            parse_clipboard_paths(
+                "file:///home/me/a%20b.txt\r\nfile://localhost/tmp/c.txt\r\n"
+            ),
+            vec!["/home/me/a b.txt".to_owned(), "/tmp/c.txt".to_owned()]
+        );
+        // 重复项只留一个，空输出就是没有文件。
+        assert_eq!(
+            parse_clipboard_paths("/tmp/a.txt\n/tmp/a.txt\n"),
+            vec!["/tmp/a.txt".to_owned()]
+        );
+        assert!(parse_clipboard_paths("").is_empty());
+        assert!(parse_clipboard_paths("  \n\n").is_empty());
+    }
+
+    #[test]
     fn base64_decoding_matches_the_standard_alphabet() {
         assert_eq!(decode_base64("aGVsbG8="), Some(b"hello".to_vec()));
         // 换行和空白被忽略。
@@ -1934,6 +2205,107 @@ mod host_tests {
         assert_eq!(tab.icon.as_deref(), Some("icons/claude.svg"));
         assert!(tab.focus);
         assert_eq!(tab.placement, TabPlacement::Active);
+    }
+
+    #[test]
+    fn opening_a_session_schedules_a_second_focus_after_the_tab_is_ready() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel
+            .launch(
+                &Agent {
+                    id: "a1".to_owned(),
+                    name: "Claude Code".to_owned(),
+                    command: "claude".to_owned(),
+                    args: String::new(),
+                    icon: String::new(),
+                },
+                &ctx,
+            )
+            .unwrap();
+        let session = stored_sessions(&mock)[0].clone();
+        assert!(mock.timers().contains_key(FOCUS_TIMER));
+        assert!(mock.tab_messages().iter().any(|(tab, key, text)| {
+            tab == WEB_TAB_ID && key == &session.key && text.contains(r#""op":"focus""#)
+        }));
+
+        // 定时器再次通过 open_web_tab 聚焦同一个 key，页面不需要用户点击终端。
+        panel.handle_events(&[Event::Timer(FOCUS_TIMER.to_owned())], &ctx);
+        assert!(mock.web_tabs().contains_key(&(WEB_TAB_ID.to_owned(), session.key)));
+    }
+
+    #[test]
+    fn a_live_running_terminal_clears_probe_without_restarting() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel
+            .launch(
+                &Agent {
+                    id: "a1".to_owned(),
+                    name: "Claude Code".to_owned(),
+                    command: "claude".to_owned(),
+                    args: String::new(),
+                    icon: String::new(),
+                },
+                &ctx,
+            )
+            .unwrap();
+        let session = stored_sessions(&mock)[0].clone();
+        panel.focus_session(&session.id, &ctx).unwrap();
+        assert!(mock.timers().contains_key(PROBE_TIMER));
+
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_message(
+                    session.key.clone(),
+                    json!({ "op": "terminal-pong" }).to_string(),
+                ),
+                &ctx,
+            )
+            .unwrap();
+        // 活着的终端只清掉探测定时器，不会被标成停止或重新启动。
+        assert!(!mock.timers().contains_key(PROBE_TIMER));
+        assert!(stored_sessions(&mock)[0].running);
+        assert_eq!(mock.web_tabs().len(), 1);
+    }
+
+    #[test]
+    fn an_unresponsive_running_terminal_restarts_with_its_resume_session() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel
+            .launch(
+                &Agent {
+                    id: "a1".to_owned(),
+                    name: "Claude Code".to_owned(),
+                    command: "claude".to_owned(),
+                    args: "--dangerously-skip-permissions".to_owned(),
+                    icon: String::new(),
+                },
+                &ctx,
+            )
+            .unwrap();
+        let mut session = stored_sessions(&mock)[0].clone();
+        session.sid = "session-123".to_owned();
+        save_sessions(&ctx, &[session.clone()]).unwrap();
+        panel.focus_session(&session.id, &ctx).unwrap();
+        assert!(mock.timers().contains_key(PROBE_TIMER));
+
+        // 没有 pong：认为系统只留下了会话记录，关闭残留 key 并按停止会话恢复。
+        panel.handle_events(&[Event::Timer(PROBE_TIMER.to_owned())], &ctx);
+        let after = stored_sessions(&mock);
+        assert!(after[0].running);
+        let tabs = mock.web_tabs();
+        let tab = tabs
+            .get(&(WEB_TAB_ID.to_owned(), session.key.clone()))
+            .unwrap();
+        let params: TerminalTabParams =
+            serde_json::from_str(tab.params.as_deref().unwrap()).unwrap();
+        assert_eq!(params.args, vec!["--resume", "session-123"]);
     }
 
     #[test]
@@ -2500,6 +2872,143 @@ mod host_tests {
         assert!(mock.tab_messages().iter().any(|(tab, key, text)| {
             tab == WEB_TAB_ID && key == &session.key && text.contains("image-error")
         }));
+    }
+
+    #[test]
+    fn renaming_from_the_terminal_updates_window_and_panel_without_echoing_back() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        config(&mock);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel
+            .handle(
+                PICKER,
+                ViewEvent::Message(json!({ "op": "select", "id": "a1" }).to_string()),
+                &ctx,
+            )
+            .unwrap();
+        let session = stored_sessions(&mock)[0].clone();
+
+        // 用户在终端里敲 /rename 登录重构，终端页把新标题发给插件。
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_message(
+                    session.key.clone(),
+                    json!({ "op": "rename", "title": "登录重构" }).to_string(),
+                ),
+                &ctx,
+            )
+            .unwrap();
+
+        // 面板里的会话标题更新。
+        assert_eq!(stored_sessions(&mock)[0].title, "登录重构");
+        // Web Tab 窗口标题更新。
+        let tabs = mock.web_tabs();
+        assert_eq!(
+            tabs.get(&(WEB_TAB_ID.to_owned(), session.key.clone()))
+                .unwrap()
+                .title,
+            "登录重构"
+        );
+        // 通知终端页更新标题。
+        assert!(mock.tab_messages().iter().any(|(tab, key, text)| {
+            tab == WEB_TAB_ID && key == &session.key && text.contains(r#""op":"title""#)
+        }));
+        // 不能再把 /rename 反向输入给终端，否则命令会被执行两遍。
+        assert!(!mock.tab_messages().iter().any(|(tab, key, text)| {
+            tab == WEB_TAB_ID && key == &session.key && text.contains("/rename 登录重构")
+        }));
+    }
+
+    #[test]
+    fn command_history_survives_reopening_the_terminal() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        config(&mock);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel
+            .handle(
+                PICKER,
+                ViewEvent::Message(json!({ "op": "select", "id": "a1" }).to_string()),
+                &ctx,
+            )
+            .unwrap();
+        let session = stored_sessions(&mock)[0].clone();
+
+        for text in ["git status", "   ", "npm test"] {
+            panel
+                .handle(
+                    WEB_TAB_ID,
+                    ViewEvent::from_tab_message(
+                        session.key.clone(),
+                        json!({ "op": "history-append", "text": text }).to_string(),
+                    ),
+                    &ctx,
+                )
+                .unwrap();
+        }
+
+        // 终端关闭后重新打开：页面用同一个 key 来拉历史，拿到之前发过的两条命令。
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_message(
+                    session.key.clone(),
+                    json!({ "op": "history-load" }).to_string(),
+                ),
+                &ctx,
+            )
+            .unwrap();
+        let reply = mock
+            .tab_messages()
+            .iter()
+            .filter(|(tab, key, text)| {
+                tab == WEB_TAB_ID && key == &session.key && text.contains("history-data")
+            })
+            .last()
+            .map(|(_, _, text)| serde_json::from_str::<Value>(text).unwrap())
+            .expect("history-data 回执");
+        assert_eq!(reply["entries"], json!(["git status", "npm test"]));
+    }
+
+    #[test]
+    fn removing_a_session_clears_its_command_history() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        config(&mock);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel
+            .handle(
+                PICKER,
+                ViewEvent::Message(json!({ "op": "select", "id": "a1" }).to_string()),
+                &ctx,
+            )
+            .unwrap();
+        let session = stored_sessions(&mock)[0].clone();
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_message(
+                    session.key.clone(),
+                    json!({ "op": "history-append", "text": "git status" }).to_string(),
+                ),
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(load_history(&session.key), vec!["git status".to_owned()]);
+
+        mock.answer_next_prompt(Some(&["ok"]));
+        panel
+            .handle(
+                VIEW,
+                ViewEvent::Message(
+                    json!({ "op": "remove", "id": session.id }).to_string(),
+                ),
+                &ctx,
+            )
+            .unwrap();
+        assert!(load_history(&session.key).is_empty());
     }
 
     #[test]

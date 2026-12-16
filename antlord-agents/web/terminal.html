@@ -198,9 +198,79 @@
     box-shadow: 0 0 0 1px rgba(76, 141, 255, .5), 0 0 12px -2px rgba(76, 141, 255, .55);
   }
 
+  /* 命令历史：右上角的时钟按钮，点开后列出执行过的命令 */
+  .history-toggle {
+    position: absolute; top: 10px; right: 14px; z-index: 7;
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 28px; height: 28px; padding: 0;
+    border-radius: 9px;
+    color: var(--openidea-fg-muted, #9da3ad);
+    background:
+      linear-gradient(180deg, rgba(255, 255, 255, .06), rgba(255, 255, 255, .015) 46%, rgba(0, 0, 0, .12)),
+      var(--openidea-bg-elevated, rgba(24, 26, 30, .82));
+    border: 1px solid rgba(255, 255, 255, .10);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, .08),
+      0 6px 16px -6px rgba(0, 0, 0, .6);
+    backdrop-filter: blur(16px) saturate(160%);
+    -webkit-backdrop-filter: blur(16px) saturate(160%);
+    cursor: pointer; user-select: none;
+    transition: color .16s ease, border-color .16s ease, box-shadow .16s ease;
+  }
+  .history-toggle:hover { color: var(--openidea-fg, #d7dae0); border-color: rgba(255, 255, 255, .2); }
+  .history-toggle:focus-visible { outline: none; border-color: var(--openidea-accent, #4c8dff); box-shadow: 0 0 0 2px rgba(76, 141, 255, .35); }
+  .history-toggle.open { color: #fff; border-color: rgba(76, 141, 255, .5); }
+
+  .history {
+    position: absolute; top: 46px; right: 14px; z-index: 7;
+    display: flex; flex-direction: column;
+    width: min(340px, calc(100vw - 28px));
+    max-height: min(52vh, 360px);
+    overflow: hidden;
+    border-radius: 14px;
+    background:
+      linear-gradient(180deg, rgba(255, 255, 255, .07), rgba(255, 255, 255, .015) 46%, rgba(0, 0, 0, .12)),
+      var(--openidea-bg-elevated, rgba(24, 26, 30, .86));
+    border: 1px solid rgba(255, 255, 255, .10);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, .09),
+      0 14px 32px -10px rgba(0, 0, 0, .7),
+      0 2px 8px rgba(0, 0, 0, .45);
+    backdrop-filter: blur(18px) saturate(160%);
+    -webkit-backdrop-filter: blur(18px) saturate(160%);
+  }
+  .history[hidden] { display: none; }
+  .history-head {
+    flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 12px 6px;
+    font-size: 11px; font-weight: 600; letter-spacing: .04em;
+    color: var(--openidea-fg-muted, #8b93a1);
+    border-bottom: 1px solid rgba(255, 255, 255, .07);
+  }
+  .history-count { font-weight: 500; color: var(--openidea-fg-faint, #7a8290); }
+  .history-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 4px; }
+  .history-list::-webkit-scrollbar { width: 6px; }
+  .history-list::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .16); border-radius: 999px; }
+  .history-list::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, .3); }
+  .history-empty { padding: 18px 10px; text-align: center; font-size: 12px; color: var(--openidea-fg-faint, #7a8290); }
+  .history-item {
+    display: flex; align-items: center; gap: 8px;
+    padding: 6px 8px; border-radius: 8px;
+    cursor: pointer;
+    font-family: var(--openidea-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 12px; line-height: 1.45;
+    color: var(--openidea-fg, #d7dae0);
+    transition: background .12s ease, color .12s ease;
+  }
+  .history-item:hover { background: rgba(255, 255, 255, .08); color: #fff; }
+  .history-item:focus-visible { outline: none; background: rgba(255, 255, 255, .08); box-shadow: 0 0 0 1px rgba(76, 141, 255, .5); }
+  /* 命令太长只占一行，超出显示省略号 */
+  .history-text { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .history-index { flex: 0 0 auto; font-size: 10px; color: var(--openidea-fg-faint, #7a8290); font-family: var(--openidea-font-ui, sans-serif); }
+
   /* 尊重系统的“减少动态效果”设置 */
   @media (prefers-reduced-motion: reduce) {
-    .quick, .grip, .chip { transition: none; }
+    .quick, .grip, .chip, .history-toggle { transition: none; }
     .chip:hover, .chip:active, .chip.dragging, .grip:active { transform: none; }
   }
 </style>
@@ -209,15 +279,29 @@
 <div class="terminal-page">
   <div class="quick" id="quick" hidden></div>
   <div class="tip" id="tip" hidden></div>
+  <div class="history-toggle" id="history-toggle" role="button" tabindex="0" title="命令历史" aria-label="命令历史" aria-expanded="false">
+    <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <circle cx="8" cy="8" r="5.6"></circle>
+      <path d="M8 4.8V8l2.2 1.3"></path>
+    </svg>
+  </div>
+  <div class="history" id="history" hidden>
+    <div class="history-head"><span>命令历史</span><span class="history-count" id="history-count"></span></div>
+    <div class="history-list" id="history-list"></div>
+  </div>
   <div id="terminal"></div>
 </div>
 <script src="./xterm.js"></script>
 <script src="./addon-fit.js"></script>
 <script>
 (() => {
-  const state = { params: null, terminal: null, fit: null, sid: "main", shellIndex: -1, fallback: false, ended: false, title: "" };
+  const state = { params: null, terminal: null, fit: null, sid: "main", shellIndex: -1, fallback: false, ended: false, ptyStarted: false, title: "" };
   const quickEl = document.getElementById("quick");
   const tipEl = document.getElementById("tip");
+  const historyToggleEl = document.getElementById("history-toggle");
+  const historyEl = document.getElementById("history");
+  const historyListEl = document.getElementById("history-list");
+  const historyCountEl = document.getElementById("history-count");
   // 清空输入框：发 DEL（退格）而不是 Ctrl-A / Ctrl-K。
   // CodeBuddy 这类 TUI 不认这两个行编辑键，会把它们当普通字符渲染成乱码，
   // 其中 \u000b 还会被当成换行，导致后面的回车变成换行而不是提交。
@@ -287,6 +371,12 @@
       }
       return;
     }
+    if (message && message.op === "terminal-ping") {
+      // 宿主用它判断“会话记录还在，但 Web Tab/PTY 是否真的还活着”。
+      // 页面刚挂载但 PTY 尚未真正产出数据时不回应，避免把空白页误判成运行中。
+      if (state.ptyStarted && !state.ended) post({ op: "terminal-pong" });
+      return;
+    }
     if (message && message.op === "input" && typeof message.data === "string" && !state.ended) {
       const data = message.data;
       // CLI 会把「命令文字 + \r」整段当成粘贴，\r 被插入成换行而不是提交。
@@ -310,15 +400,49 @@
       return;
     }
     if (message && message.op === "image-path" && typeof message.path === "string") {
-      const path = message.path;
-      // 路径里有空格就加引号，免得被 CLI 拆成多个参数。
-      const text = /s/.test(path) ? '"' + path + '"' : path;
-      if (!state.ended) post({ op: "pty-input", sessionId: state.sid, data: text + " " });
-      toast("已粘贴图片：" + path);
+      sendInput(quotePath(message.path) + " ");
+      toast("已粘贴图片：" + message.path);
       return;
     }
     if (message && message.op === "image-error") {
       toast(String(message.message || "粘贴图片失败。"), "error");
+      return;
+    }
+    if (message && message.op === "file-paths") {
+      const paths = Array.isArray(message.paths)
+        ? message.paths.filter((path) => typeof path === "string" && path.trim())
+        : [];
+      const imageFile = pendingPasteImage;
+      pendingPasteImage = null;
+      if (paths.length) insertFilePaths(paths);
+      // 剪贴板里没有文件路径（比如截图），回退到图片落盘流程。
+      else if (imageFile) pasteImage(imageFile);
+      else toast("剪贴板里没有可粘贴的文件路径。", "error");
+      return;
+    }
+    // 插件在聚焦会话时发来 focus：把键盘焦点交给终端。
+    if (message && message.op === "focus") {
+      focusTerminal();
+      // 宿主切标签时自己的聚焦可能晚于这条消息，稍后再确认一次。
+      window.setTimeout(focusTerminal, 60);
+      return;
+    }
+    if (message && message.op === "history-data") {
+      // 恢复之前终端会话留下的命令：没有当前终端的行号（line = -1），点击时只提示不定位。
+      const entries = Array.isArray(message.entries) ? message.entries : [];
+      const restored = [];
+      entries.forEach((item) => {
+        const text = String(item || "").trim();
+        if (text) restored.push({ text, line: -1 });
+      });
+      if (restored.length) {
+        // 恢复的记录放在当前已有记录前面。
+        commandHistory.unshift(...restored);
+        if (commandHistory.length > HISTORY_LIMIT) {
+          commandHistory.splice(0, commandHistory.length - HISTORY_LIMIT);
+        }
+        if (!historyEl.hidden) renderHistory();
+      }
       return;
     }
     if (message && message.op === "toast" && typeof message.message === "string") {
@@ -327,6 +451,11 @@
     }
     if (!message || typeof message.op !== "string") return;
     if (message.op === "pty-data" && message.sessionId === state.sid) {
+      if (!state.ptyStarted) {
+        state.ptyStarted = true;
+        // 只有 PTY 真正产出过数据才报告 ready，空白 Web Tab 不会误清探活定时器。
+        post({ op: "terminal-ready" });
+      }
       state.terminal.write(message.data || "");
       if (Number.isSafeInteger(message.sequence)) post({ op: "pty-ack", sessionId: state.sid, sequence: message.sequence });
     } else if (message.op === "pty-exit" && message.sessionId === state.sid) {
@@ -353,6 +482,16 @@
     const { cols, rows } = dimensions();
     post({ op: "pty-resize", sessionId: state.sid, cols, rows });
   };
+  // 把键盘焦点交给终端：新开/重开页面、切回标签后都能直接打字，不用先点一下终端。
+  // 页面在沙箱 iframe 里，宿主的编辑器只把焦点放在外层容器上；先让 iframe 窗口自己
+  // 请求焦点（window.focus），再把焦点交给 xterm 的输入框。
+  const focusTerminal = () => {
+    if (!state.terminal || state.ended) return;
+    if (!document.hasFocus()) {
+      try { window.focus(); } catch (_) { /* 忽略：宿主可能不允许 */ }
+    }
+    state.terminal.focus();
+  };
   // 点一下快捷指令：先清掉输入框里已有的文字，再输入命令，最后单独补一次回车立即执行。
   const runQuick = (command) => {
     const content = String((command && command.content) || "").trim();
@@ -361,16 +500,245 @@
       setStatus("终端已停止，重新打开会话后再试。", true);
       return;
     }
-    const sid = state.sid;
-    post({ op: "pty-input", sessionId: sid, data: CLEAR_KEYS });
-    post({ op: "pty-input", sessionId: sid, data: content });
+    sendInput(CLEAR_KEYS);
+    sendInput(content);
     // 和改名一致：命令文字和回车必须分两次发，否则 CLI 会把整段当成粘贴，
     // \r 被插入成换行，命令不会提交执行。
     window.setTimeout(() => {
-      if (!state.ended) post({ op: "pty-input", sessionId: sid, data: "\r" });
+      if (!state.ended) sendInput("\r");
     }, 50);
     state.terminal && state.terminal.focus();
   };
+
+  // ===== 命令历史 =====
+  // 记录用户在终端里输入并回车执行的命令，以及按下回车时终端缓冲区所在的行号，
+  // 点击历史项时滚回那一行。TUI 读的是原始按键，所以这里按按键自己拼出输入行。
+  const HISTORY_LIMIT = 500;
+  const commandHistory = [];
+  let inputBuffer = "";
+  let inputPasting = false;
+  // 转义序列可能被拆到多次输入里：esc（刚读到 ESC）/ csi（ESC [ 或 ESC O）/
+  // osc（ESC ] 到 BEL 或 ST）/ string（DCS、APC、PM、SOS 到 ST），以及它们内部的 ESC 状态。
+  let inputEscape = "";
+  let inputSeq = "";
+
+  // 发往 PTY 的用户输入统一出口：发出去的同时喂给历史解析器。
+  const sendInput = (data) => {
+    if (state.ended) return;
+    post({ op: "pty-input", sessionId: state.sid, data });
+    recordInput(data);
+  };
+
+  const recordInput = (data) => {
+    for (let index = 0; index < data.length; index += 1) {
+      const ch = data[index];
+      const code = data.charCodeAt(index);
+      // 1) 正在读一个转义序列：整段吃掉，不进入命令文本。
+      if (inputEscape) {
+        inputSeq += ch;
+        if (inputEscape === "esc") {
+          if (ch === "[") { inputEscape = "csi"; continue; }
+          if (ch === "]") { inputEscape = "osc"; continue; }
+          if (ch === "P" || ch === "_" || ch === "^" || ch === "X") { inputEscape = "string"; continue; }
+          // 其余两字符序列（ESC O xxx、ESC = 等）：第二个字符吃掉就结束。
+          inputEscape = "";
+          continue;
+        }
+        if (inputEscape === "csi") {
+          // CSI 到 0x40..0x7E 的终止字节结束（ESC O / SS3 的单个字母也落在这个范围）。
+          if (code >= 0x40 && code <= 0x7e) {
+            if (inputSeq === "\u001b[200~") inputPasting = true;
+            else if (inputSeq === "\u001b[201~") inputPasting = false;
+            inputEscape = "";
+          }
+          continue;
+        }
+        if (inputEscape === "osc") {
+          if (code === 0x07) { inputEscape = ""; continue; }        // BEL 终止
+          if (ch === "\u001b") inputEscape = "oscEsc";             // 可能是 ST（ESC \）
+          continue;
+        }
+        if (inputEscape === "oscEsc") {
+          inputEscape = ch === "\\" ? "" : "osc";
+          continue;
+        }
+        if (inputEscape === "string") {
+          if (ch === "\u001b") inputEscape = "stringEsc";
+          continue;
+        }
+        if (inputEscape === "stringEsc") {
+          inputEscape = ch === "\\" ? "" : "string";
+          continue;
+        }
+      }
+      if (ch === "\u001b") {
+        // 终端回复给 TUI 的各种查询响应（如 OSC 11 背景色）也走 onData，
+        // 必须整段跳过，否则会混进命令文本里变成乱码。
+        inputEscape = "esc";
+        inputSeq = "\u001b";
+        continue;
+      }
+      if (ch === "\r" || ch === "\n") {
+        // 粘贴内容里的换行只是文本的一部分，不提交。
+        if (inputPasting) { inputBuffer += "\n"; continue; }
+        commitInput();
+        continue;
+      }
+      if (code === 0x7f || code === 0x08) {
+        // DEL / 退格：删掉当前行最后一个字符。
+        inputBuffer = inputBuffer.slice(0, -1);
+        continue;
+      }
+      if (code === 0x03 || code === 0x15) {
+        // Ctrl-C / Ctrl-U：放弃当前正在输入的内容。
+        inputBuffer = "";
+        inputPasting = false;
+        inputEscape = "";
+        continue;
+      }
+      if (code < 0x20) continue; // 其余控制键不进入命令文本
+      inputBuffer += ch;
+    }
+  };
+
+  const commitInput = () => {
+    const text = inputBuffer.trim();
+    inputBuffer = "";
+    inputPasting = false;
+    inputEscape = "";
+    if (!text) return;
+    const buffer = state.terminal && state.terminal.buffer && state.terminal.buffer.active;
+    const line = buffer ? buffer.baseY + buffer.cursorY : 0;
+    commandHistory.push({ text, line });
+    if (commandHistory.length > HISTORY_LIMIT) commandHistory.shift();
+    // 存到插件里，终端关闭重开后还能恢复。
+    post({ op: "history-append", text });
+    // 在终端里直接敲 `/rename 新标题`：把新标题同步给窗口和会话列表。
+    const rename = /^\/rename(?:\s+(.+))?$/.exec(text);
+    if (rename && rename[1] && rename[1].trim()) {
+      post({ op: "rename", title: rename[1].trim() });
+    }
+    if (!historyEl.hidden) renderHistory();
+  };
+
+  // 历史列表：每条命令一行，太长用省略号，点击把终端滚到执行时的位置。
+  const renderHistory = () => {
+    historyListEl.textContent = "";
+    historyCountEl.textContent = commandHistory.length ? commandHistory.length + " 条" : "";
+    if (!commandHistory.length) {
+      const empty = document.createElement("div");
+      empty.className = "history-empty";
+      empty.textContent = "还没有在终端里执行过命令";
+      historyListEl.appendChild(empty);
+      return;
+    }
+    commandHistory.forEach((entry, index) => {
+      const item = document.createElement("div");
+      item.className = "history-item";
+      item.setAttribute("role", "button");
+      item.tabIndex = 0;
+      item.title = entry.text;
+      const textEl = document.createElement("span");
+      textEl.className = "history-text";
+      // 多行命令在列表里压成一行展示，完整内容在 title 里。
+      textEl.textContent = entry.text.replace(/\s+/g, " ");
+      const indexEl = document.createElement("span");
+      indexEl.className = "history-index";
+      indexEl.textContent = String(index + 1);
+      item.appendChild(textEl);
+      item.appendChild(indexEl);
+      item.addEventListener("click", () => jumpToHistory(entry));
+      item.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          jumpToHistory(entry);
+        }
+      });
+      historyListEl.appendChild(item);
+    });
+  };
+
+  const openHistory = () => {
+    historyEl.hidden = false;
+    historyToggleEl.classList.add("open");
+    historyToggleEl.setAttribute("aria-expanded", "true");
+    renderHistory();
+    // 默认停在最新的命令上。
+    historyListEl.scrollTop = historyListEl.scrollHeight;
+  };
+
+  const closeHistory = () => {
+    historyEl.hidden = true;
+    historyToggleEl.classList.remove("open");
+    historyToggleEl.setAttribute("aria-expanded", "false");
+  };
+
+  const toggleHistory = () => {
+    if (historyEl.hidden) openHistory();
+    else closeHistory();
+  };
+
+  // 在当前 xterm scrollback 中找恢复历史的命令回显行。
+  // 重开终端后行号会变化，不能复用旧页面的 line，只能按命令文本重新定位。
+  const findHistoryLine = (text) => {
+    const buffer = state.terminal && state.terminal.buffer && state.terminal.buffer.active;
+    if (!buffer || typeof buffer.getLine !== "function") return -1;
+    const lines = String(text || "")
+      .split(/\r?\n/)
+      .map((line) => line.replace(/\s+/g, " ").trim())
+      .filter(Boolean);
+    if (!lines.length) return -1;
+    // 多行命令用第一行作为定位锚点；命令回显通常从这一行开始。
+    const needle = lines[0];
+    for (let line = 0; line < buffer.length; line += 1) {
+      const item = buffer.getLine(line);
+      if (!item || typeof item.translateToString !== "function") continue;
+      const rendered = item.translateToString(true).replace(/\s+/g, " ").trim();
+      if (rendered.includes(needle)) return line;
+    }
+    return -1;
+  };
+
+  // 点击历史：把终端视口滚到这条命令执行时所在的行。
+  const jumpToHistory = (entry) => {
+    const terminal = state.terminal;
+    if (!terminal) return;
+    closeHistory();
+    const buffer = terminal.buffer.active;
+    let line = entry.line >= 0 ? entry.line : findHistoryLine(entry.text);
+    if (line < 0) {
+      toast("当前终端的历史输出中没有找到这条指令，可能已经超出 scrollback 范围。", "error");
+      return;
+    }
+    // 命令块在 TUI 里通常还有一行提示/上内边距；定位到命令文字行会把块的下边缘
+    // 顶到视口上沿。向前留两行，让用户看到命令块的上边框和完整起始位置。
+    const topEdge = Math.max(0, line - 2);
+    // 缓冲区滚动裁剪过时行号可能越界，夹回可滚动范围。
+    terminal.scrollToLine(Math.min(topEdge, buffer.baseY));
+  };
+
+  historyToggleEl.addEventListener("click", (event) => {
+    event.stopPropagation();
+    toggleHistory();
+  });
+  historyToggleEl.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      toggleHistory();
+    }
+  });
+  // 点面板外或按 Esc 收起历史面板。
+  document.addEventListener("mousedown", (event) => {
+    if (historyEl.hidden) return;
+    if (historyEl.contains(event.target) || historyToggleEl.contains(event.target)) return;
+    closeHistory();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !historyEl.hidden) {
+      closeHistory();
+      event.stopPropagation();
+    }
+  }, true);
 
   // 自绘提示气泡：按锚点定位，优先浮在锚点上方，放不下就翻到下方，并夹在可视区内。
   let tipTimer = 0;
@@ -637,22 +1005,48 @@
     reader.readAsDataURL(file);
   };
 
+  // 路径里有空格就加引号，免得被 CLI 拆成多个参数。
+  const quotePath = (path) => (/\s/.test(path) ? '"' + path + '"' : path);
+  // 一次粘贴里的图片文件：先等插件回文件路径，为空时再走图片落盘。
+  let pendingPasteImage = null;
+  const insertFilePaths = (paths) => {
+    const text = paths.map(quotePath).join(" ") + " ";
+    sendInput(text);
+    toast(paths.length > 1 ? "已粘贴 " + paths.length + " 个文件路径" : "已粘贴文件：" + paths[0]);
+  };
+
   // 用捕获阶段，抢在 xterm 自己的 paste 处理之前。
   document.addEventListener("paste", (event) => {
     if (state.ended) return;
     const data = event.clipboardData;
-    if (!data || !data.items) return;
-    for (let index = 0; index < data.items.length; index += 1) {
-      const item = data.items[index];
-      if (item.kind !== "file" || !String(item.type || "").startsWith("image/")) continue;
+    if (!data) return;
+    const items = data.items || [];
+    let imageFile = null;
+    let otherFile = false;
+    for (let index = 0; index < items.length; index += 1) {
+      const item = items[index];
+      if (item.kind !== "file") continue;
       const file = item.getAsFile();
       if (!file) continue;
-      // 拦掉默认行为，避免 xterm 也把这内容当文本插进去。
-      event.preventDefault();
-      event.stopPropagation();
-      pasteImage(file);
-      return;
+      if (String(item.type || "").startsWith("image/")) {
+        if (!imageFile) imageFile = file;
+      } else {
+        otherFile = true;
+      }
     }
+    // 有的平台复制文件时只给出 Files 类型，拿不到具体 File 对象。
+    const types = data.types || [];
+    const hasFilesType = Array.prototype.indexOf.call(types, "Files") >= 0;
+    // 没有文件项就是普通文本粘贴，交给 xterm 自己处理。
+    if (!imageFile && !otherFile && !hasFilesType) return;
+    // 拦掉默认行为，避免 xterm 也把这内容当文本插进去。
+    event.preventDefault();
+    event.stopPropagation();
+    pendingPasteImage = imageFile;
+    // 先问插件要系统剪贴板里的文件路径：复制的是文件（包括图片文件）就用原路径；
+    // 截图之类没有文件路径的，回执为空再走图片落盘流程。
+    post({ op: "paste-files" });
+    if (otherFile || hasFilesType || !imageFile) toast("正在读取剪贴板文件…");
   }, true);
 
   // 普通鼠标只有纵向滚轮：滚轮在指令条上时改成横向滚动。
@@ -681,10 +1075,28 @@
   }, true);
 
   window.openidea.onMessage(handleHostMessage);
+  // 宿主 Web Tab 可见性变化：从隐藏切回可见时把键盘焦点交还终端。
+  let tabVisible = null;
+  if (window.openidea.tab && typeof window.openidea.tab.onChange === "function") {
+    window.openidea.tab.onChange((snapshot) => {
+      const visible = !!(snapshot && snapshot.visible);
+      const shown = tabVisible === false && visible;
+      tabVisible = visible;
+      if (shown) focusTerminal();
+    });
+  }
   window.addEventListener("resize", fitAndResize);
   window.addEventListener("pagehide", stopForPageClose);
-  // 切回这个终端标签时重新拉一次快捷指令，配置改过后不用重开会话。
-  window.addEventListener("focus", () => { if (!state.ended) post({ op: "quick-load" }); });
+  // 切回这个终端标签时重新拉一次快捷指令，配置改过后不用重开会话；同时把焦点交还终端。
+  window.addEventListener("focus", () => {
+    if (state.ended) return;
+    post({ op: "quick-load" });
+    focusTerminal();
+  });
+  // 从别的标签切回来（页面重新可见）时同样聚焦终端。
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) focusTerminal();
+  });
 
   const boot = async () => {
     state.terminal = new Terminal({
@@ -701,16 +1113,28 @@
     state.terminal.loadAddon(state.fit);
     state.terminal.open(document.getElementById("terminal"));
     state.fit.fit();
-    state.terminal.onData((data) => { if (!state.ended) post({ op: "pty-input", sessionId: state.sid, data }); });
+    state.terminal.onData((data) => sendInput(data));
+    // 宿主注入的 frame-bridge 在首次按键时会把焦点交给 [autofocus] 元素：
+    // 标在 xterm 的输入框上，WebKit 忽略未交互前的 focus() 时也能靠它兜底。
+    const helper = document.querySelector(".xterm-helper-textarea");
+    if (helper) helper.setAttribute("autofocus", "");
+    // 页面一打开就把焦点给终端，新建/重开会话后不用先点一下终端才能输入。
+    focusTerminal();
     const tab = await window.openidea.tab.get();
+    tabVisible = !!(tab && tab.visible);
     state.params = JSON.parse(tab && tab.params ? tab.params : "{}");
     setTitle(tab && tab.title ? tab.title : (state.params.title || "新会话"));
     quickPosition = state.params.quick_position || null;
     renderQuick(Array.isArray(state.params.quick) ? state.params.quick : []);
     // 页面参数可能比插件里的配置旧，再向宿主拉一次最新的快捷指令。
     post({ op: "quick-load" });
+    // 恢复这个会话之前发过的命令历史。
+    post({ op: "history-load" });
     if (!state.params.program) { setStatus("缺少启动命令", true); return; }
     spawn(state.params.program, Array.isArray(state.params.args) ? state.params.args : [], "main");
+    // 参数是异步拿到的，等这一轮结束后再确认一次焦点；宿主稍后可能把焦点放回外层容器，再补一次。
+    window.setTimeout(focusTerminal, 0);
+    window.setTimeout(focusTerminal, 80);
   };
   boot().catch((error) => { setStatus(String(error), true); });
 })();

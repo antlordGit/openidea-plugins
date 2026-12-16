@@ -68,18 +68,19 @@
 
   .rows { padding: 0 6px; }
   .row {
-    display: flex; align-items: flex-start; gap: 10px;
+    display: flex; align-items: center; gap: 10px;
     padding: 8px 8px; border-radius: var(--openidea-radius-control, 6px);
     cursor: pointer; position: relative;
   }
   .row:hover { background: var(--openidea-bg-hover, rgba(255, 255, 255, 0.06)); }
   .row.active { background: var(--openidea-bg-selected, rgba(76, 141, 255, 0.2)); }
-  .lead { flex: 0 0 auto; display: flex; flex-direction: column; align-items: center; }
+  /* 最左边的智能体图标：在会话行里垂直居中 */
+  .lead { flex: 0 0 auto; display: flex; align-items: center; justify-content: center; }
   .agent-icon {
-    order: -1; flex: 0 0 auto; width: 20px; height: 20px; margin-top: 4px; object-fit: contain;
+    flex: 0 0 auto; width: 20px; height: 20px; object-fit: contain;
   }
   .row.running .title { color: var(--openidea-fg-strong, var(--openidea-fg, #e6eaf2)); }
-  .text { flex: 1 1 auto; min-width: 0; padding-right: 12px; }
+  .text { flex: 1 1 auto; min-width: 0; padding-right: 22px; }
   .title {
     font-size: 13px;
     font-weight: 600;
@@ -104,10 +105,16 @@
   .meta .sep { color: var(--openidea-fg-faint, #7a8290); }
   .meta .state { flex: 0 0 auto; font-size: 11px; color: var(--openidea-fg-faint, #7a8290); }
   .meta .state.running { color: var(--openidea-success, #3fb950); }
-  .row .tools {
-    position: absolute; right: 6px; top: 6px; display: none; gap: 2px;
+  /* 右侧操作列：上面是关闭会话按钮，下方同一列是勾选框 */
+  .row .side {
+    position: absolute; right: 6px; top: 6px;
+    display: flex; flex-direction: column; align-items: center; gap: 4px;
   }
-  .row:hover .tools { display: flex; }
+  .row .tools {
+    display: flex; justify-content: center; height: 20px;
+    visibility: hidden;
+  }
+  .row:hover .tools { visibility: visible; }
   .tool {
     width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; cursor: pointer;
     display: inline-flex; align-items: center; justify-content: center;
@@ -164,7 +171,7 @@
   .bulk-btn.danger { color: var(--openidea-danger, #f85149); }
 
   .pick {
-    flex: 0 0 auto; width: 13px; height: 13px; margin: 3px 0 0; cursor: pointer;
+    flex: 0 0 auto; width: 13px; height: 13px; margin: 0; cursor: pointer;
     accent-color: var(--openidea-accent, #4c8dff);
     visibility: hidden;
   }
@@ -212,6 +219,9 @@
   var collapsed = {};   // 按日期分组的折叠状态
   var selected = {};    // 多选：id -> true
   var activeId = '';
+  // 用来识别插件推来的“新建会话”数据；新会话出现时自动选中它。
+  var knownSessionIds = {};
+  state.sessions.forEach(function (session) { knownSessionIds[session.id] = true; });
 
   var listEl = document.getElementById('list');
   var searchEl = document.getElementById('search');
@@ -352,7 +362,8 @@
       render();
     });
     var lead = element('div', 'lead');
-    lead.appendChild(pick);
+    // 右侧操作列：关闭按钮在上，勾选框在它下方、同一列（顺序在后面追加）。
+    var side = element('div', 'side');
     var iconUrl = sessionIconUrl(session.icon);
     if (iconUrl) {
       var icon = element('img', 'agent-icon');
@@ -445,7 +456,9 @@
       post({ op: 'remove', id: session.id });
     });
     tools.appendChild(remove);
-    node.appendChild(tools);
+    side.appendChild(tools);
+    side.appendChild(pick);
+    node.appendChild(side);
 
     var clickTimer = null;
     node.addEventListener('click', function () {
@@ -662,7 +675,26 @@
         return;
       }
       if (message && message.op === 'data') {
+        var previousSessions = state.sessions;
+        var previousIds = knownSessionIds;
         state = normalize(message.data);
+
+        // 插件推来新会话后，默认高亮刚刚创建的那一条，而不是保留上次选中的旧会话。
+        var added = state.sessions.filter(function (session) {
+          return !previousIds[session.id] && !knownSessionIds[session.id];
+        });
+        if (!added.length && previousSessions.length === 0 && state.sessions.length === 1) {
+          added = state.sessions.slice();
+        }
+        if (added.length) {
+          added.sort(function (a, b) {
+            return (b.createdAt || 0) - (a.createdAt || 0);
+          });
+          activeId = added[0].id;
+        }
+        knownSessionIds = {};
+        state.sessions.forEach(function (session) { knownSessionIds[session.id] = true; });
+
         // 已经被删掉的会话不再算选中。
         var alive = {};
         state.sessions.forEach(function (session) { if (selected[session.id]) alive[session.id] = true; });
