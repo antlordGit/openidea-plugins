@@ -39,3 +39,7 @@ openidea-plugin link czw-agent-panel
 ```
 
 `czw-git-commit` 同理，将目录名替换为 `czw-git-commit`。
+
+## 联系作者
+
+- 微信：`lxziczw`（添加时请备注来意，欢迎反馈问题和建议）
