@@ -134,6 +134,19 @@
     color: #fff;
   }
   .tip-body { white-space: pre-wrap; }
+  /* 轻提示：贴在终端底部居中，用于「已粘贴图片 / 图片过大」这类即时反馈 */
+  .tip.toast {
+    left: 50%; top: auto; bottom: 18px;
+    transform: translateX(-50%);
+    max-height: none; overflow: hidden;
+    padding: 8px 12px;
+    font-family: var(--openidea-font-ui, sans-serif);
+    font-size: 12px; line-height: 1.45;
+    -webkit-mask-image: none; mask-image: none;
+  }
+  .tip.toast.show { transform: translateX(-50%); }
+  .tip.toast.error { color: #ffb4ad; border-color: rgba(248, 81, 73, .45); }
+
   /* 短提示（如“拖动移动位置”）用界面字体，不需要等宽 */
   .tip.hint {
     font-family: var(--openidea-font-ui, sans-serif);
@@ -265,6 +278,14 @@
   const handleHostMessage = (raw) => {
     let message;
     try { message = JSON.parse(raw); } catch (_) { return; }
+    // 侧边栏关闭会话时先通知页面主动结束 PTY，避免后台残留终端进程。
+    if (message && message.op === "shutdown") {
+      if (!state.ended) {
+        state.ended = true;
+        post({ op: "pty-kill", sessionId: state.sid });
+      }
+      return;
+    }
     if (message && message.op === "input" && typeof message.data === "string" && !state.ended) {
       post({ op: "pty-input", sessionId: state.sid, data: message.data });
       return;
@@ -275,6 +296,22 @@
     }
     if (message && message.op === "quick-commands") {
       renderQuick(message.commands);
+      return;
+    }
+    if (message && message.op === "image-path" && typeof message.path === "string") {
+      const path = message.path;
+      // 路径里有空格就加引号，免得被 CLI 拆成多个参数。
+      const text = /s/.test(path) ? '"' + path + '"' : path;
+      if (!state.ended) post({ op: "pty-input", sessionId: state.sid, data: text + " " });
+      toast("已粘贴图片：" + path);
+      return;
+    }
+    if (message && message.op === "image-error") {
+      toast(String(message.message || "粘贴图片失败。"), "error");
+      return;
+    }
+    if (message && message.op === "toast" && typeof message.message === "string") {
+      toast(message.message, message.tone === "error" ? "error" : undefined);
       return;
     }
     if (!message || typeof message.op !== "string") return;
@@ -319,10 +356,32 @@
 
   // 自绘提示气泡：按锚点定位，优先浮在锚点上方，放不下就翻到下方，并夹在可视区内。
   let tipTimer = 0;
+  let toastTimer = 0;
   const hideTip = () => {
     window.clearTimeout(tipTimer);
-    tipEl.classList.remove("show");
+    window.clearTimeout(toastTimer);
+    tipEl.classList.remove("show", "toast", "error");
+    tipEl.style.left = "";
+    tipEl.style.top = "";
     tipEl.hidden = true;
+  };
+  // 轻提示：复用同一个气泡，2.6 秒后自动消失。
+  const toast = (text, tone) => {
+    window.clearTimeout(tipTimer);
+    window.clearTimeout(toastTimer);
+    tipEl.classList.remove("hint");
+    tipEl.classList.add("toast");
+    tipEl.classList.toggle("error", tone === "error");
+    tipEl.style.left = "";
+    tipEl.style.top = "";
+    tipEl.textContent = "";
+    const body = document.createElement("div");
+    body.className = "tip-body";
+    body.textContent = String(text || "");
+    tipEl.appendChild(body);
+    tipEl.hidden = false;
+    tipEl.classList.add("show");
+    toastTimer = window.setTimeout(hideTip, 2600);
   };
   const showTip = (title, text, anchor, hint) => {
     const head = String(title || "").trim();
@@ -343,6 +402,7 @@
     bodyEl.textContent = body || head;
     tipEl.appendChild(bodyEl);
     tipEl.classList.toggle("hint", !!hint);
+    tipEl.classList.remove("toast", "error");
     tipEl.hidden = false;
     const rect = tipEl.getBoundingClientRect();
     const margin = 8;
@@ -535,6 +595,48 @@
     if (quickPosition) placeQuick(quickPosition.left, quickPosition.top);
   };
 
+  // 粘贴图片：浏览器只能从 paste 事件里读到剪贴板图片，转成 base64 交给插件落盘，
+  // 插件回一个绝对路径，再把路径输入到 PTY，让 CLI 智能体自己读这张图。
+  const MAX_PASTE_BYTES = 8 * 1024 * 1024;
+  const pasteImage = (file) => {
+    if (file.size > MAX_PASTE_BYTES) {
+      toast("图片超过 8 MB，没有粘贴。", "error");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || "");
+      const comma = result.indexOf(",");
+      const data = comma >= 0 ? result.slice(comma + 1) : "";
+      if (!data) {
+        toast("读取剪贴板图片失败。", "error");
+        return;
+      }
+      toast("正在粘贴图片…");
+      post({ op: "paste-image", mime: file.type || "image/png", data });
+    };
+    reader.onerror = () => toast("读取剪贴板图片失败。", "error");
+    reader.readAsDataURL(file);
+  };
+
+  // 用捕获阶段，抢在 xterm 自己的 paste 处理之前。
+  document.addEventListener("paste", (event) => {
+    if (state.ended) return;
+    const data = event.clipboardData;
+    if (!data || !data.items) return;
+    for (let index = 0; index < data.items.length; index += 1) {
+      const item = data.items[index];
+      if (item.kind !== "file" || !String(item.type || "").startsWith("image/")) continue;
+      const file = item.getAsFile();
+      if (!file) continue;
+      // 拦掉默认行为，避免 xterm 也把这内容当文本插进去。
+      event.preventDefault();
+      event.stopPropagation();
+      pasteImage(file);
+      return;
+    }
+  }, true);
+
   // 普通鼠标只有纵向滚轮：滚轮在指令条上时改成横向滚动。
   quickEl.addEventListener("wheel", (event) => {
     const scroller = quickEl.querySelector(".chips");
@@ -543,6 +645,22 @@
     event.preventDefault();
     scroller.scrollLeft += event.deltaY;
   }, { passive: false });
+
+  // 全局搜索：macOS 是 ⌘⇧F，Windows/Linux 是 Ctrl+Shift+F，这里两种都接住。
+  // 终端页面在沙箱 iframe 里，xterm 会先看到按键；在捕获阶段拦截，避免被它吞掉，
+  // 再交给插件调用 IDE 的「在文件中查找」动作（需要 ide.commands 权限）。
+  const isGlobalSearchKey = (event) => {
+    if (event.isComposing || event.altKey) return false;
+    if (!event.shiftKey || !(event.ctrlKey || event.metaKey)) return false;
+    if (event.ctrlKey && event.metaKey) return false;
+    return event.code === "KeyF" || event.key === "F" || event.key === "f";
+  };
+  window.addEventListener("keydown", (event) => {
+    if (!isGlobalSearchKey(event)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    post({ op: "global-search" });
+  }, true);
 
   window.openidea.onMessage(handleHostMessage);
   window.addEventListener("resize", fitAndResize);

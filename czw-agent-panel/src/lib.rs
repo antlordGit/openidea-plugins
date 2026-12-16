@@ -26,6 +26,8 @@ const AGENTS_KEY: &str = "agents";
 const QUICK_KEY: &str = "quick-commands";
 /// 快捷指令浮层拖到哪儿，所有终端页面共用同一个位置。
 const QUICK_POSITION_KEY: &str = "quick-position";
+/// 终端里粘贴图片时，图片先写进插件私有目录（不需要 fs.* 授权），再把路径输入终端。
+const MAX_PASTED_IMAGE_BYTES: usize = 8 << 20;
 const SESSIONS_PREFIX: &str = "sessions:";
 /// 新会话的标题；主体区域标签页只显示这个纯标题。
 const NEW_TITLE: &str = "新会话";
@@ -240,6 +242,7 @@ impl Plugin for AgentPanel {
                 if let Ok(message) = serde_json::from_str::<Value>(&text) {
                     match message["op"].as_str() {
                         Some("session-exit") => changed |= mark_session_stopped(ctx, &key),
+                        Some("global-search") => open_global_search(&key),
                         Some("rename") => {
                             if let Some(title) = message["title"].as_str() {
                                 let _ = self.rename_by_key(&key, title, ctx);
@@ -254,6 +257,18 @@ impl Plugin for AgentPanel {
             push_sessions(ctx);
         }
         watch_running_sessions(ctx);
+    }
+}
+
+/// 在终端页面按下全局搜索快捷键时，执行 IDE 自带的「在文件中查找」动作。
+/// 执行 IDE 动作需要 `ide.commands` 权限；未授权或执行失败时在终端底部给出提示。
+fn open_global_search(key: &str) {
+    if host::execute_command("find.inPath", None).is_err() {
+        let _ = host::post_tab_message(
+            WEB_TAB_ID,
+            key,
+            r#"{"op":"toast","message":"无法打开全局搜索，请在设置 › 插件中允许 antlord-agents 运行 IDE 命令。","tone":"error"}"#,
+        );
     }
 }
 
@@ -358,6 +373,8 @@ impl Views for AgentPanel {
                                     self.rename_by_key(&message.key, title, ctx)?;
                                 }
                             }
+                            // 终端里的全局搜索快捷键：调用 IDE 自带的「在文件中查找」。
+                            Some("global-search") => open_global_search(&message.key),
                             // 终端页面打开或重新获得焦点时，拉一次最新的快捷指令。
                             Some("quick-load") => {
                                 let payload = quick_commands_message();
@@ -375,6 +392,22 @@ impl Views for AgentPanel {
                                     left: value["left"].as_f64().unwrap_or_default(),
                                     top: value["top"].as_f64().unwrap_or_default(),
                                 })?;
+                            }
+                            // 粘贴图片：落盘后把路径回给终端页面，由它输入到 PTY。
+                            Some("paste-image") => {
+                                let mime = value["mime"].as_str().unwrap_or("image/png");
+                                let data = value["data"].as_str().unwrap_or_default();
+                                let reply = match save_pasted_image(mime, data) {
+                                    Ok(path) => json!({ "op": "image-path", "path": path }),
+                                    Err(error) => {
+                                        json!({ "op": "image-error", "message": error.to_string() })
+                                    }
+                                };
+                                let _ = host::post_tab_message(
+                                    WEB_TAB_ID,
+                                    &message.key,
+                                    &reply.to_string(),
+                                );
                             }
                             _ => {}
                         }
@@ -573,10 +606,12 @@ impl AgentPanel {
         Ok(())
     }
 
-    /// 关闭选中的 Web Tab。每个标签页拥有自己的 PTY，宿主会在关闭标签时立即销毁它，
-    /// 因此批量关闭不再需要聚焦、等待、重试，也不会把确认框延迟到下一个终端。
+    /// 关闭对应的 Web Tab。每个标签页拥有自己的 PTY，宿主会在关闭标签时立即销毁它；
+    /// 即使会话状态已经是「已停止」，也要关掉可能仍然开着的窗口，避免终端页面留在后台占用内存。
     fn queue_terminal_closes(&mut self, sessions: &[Session]) {
-        for session in sessions.iter().filter(|session| session.running) {
+        for session in sessions {
+            // 先让终端页面主动 pty-kill 结束进程，再关闭 Web Tab 释放页面内存。
+            let _ = host::post_tab_message(WEB_TAB_ID, &session.key, r#"{"op":"shutdown"}"#);
             let _ = host::close_web_tab(WEB_TAB_ID, &session.key);
         }
     }
@@ -654,7 +689,7 @@ impl AgentPanel {
             )
         } else {
             format!(
-                "关闭「{} · {}」并删除这条会话？\n它的终端已经停止，只删除列表里的记录。",
+                "关闭「{} · {}」并删除这条会话？\n它的终端已经停止，会关闭仍可能开着的终端标签页并删除列表记录。",
                 session.title, session.agent
             )
         };
@@ -662,9 +697,8 @@ impl AgentPanel {
             return Ok(());
         }
 
-        if session.running {
-            self.queue_terminal_closes(std::slice::from_ref(&session));
-        }
+        // 无论运行中还是已停止，都关闭对应的 Web Tab：已停止的会话也可能留着页面在后台。
+        self.queue_terminal_closes(std::slice::from_ref(&session));
         sessions.remove(index);
         save_sessions(ctx, &sessions)?;
         push_sessions(ctx);
@@ -1091,6 +1125,77 @@ fn reorder_quick_commands(ids: &[String]) -> Result<(), Error> {
     }
     ordered.append(&mut commands);
     save_quick_commands(&ordered)
+}
+
+/// 终端里粘贴的图片：解码 base64，按图片真实格式写进插件私有目录，返回绝对路径。
+/// 私有目录（fs::plugin_dir）里的文件不需要 fs.* 授权，所以插件不必新增权限。
+fn save_pasted_image(_mime: &str, data: &str) -> Result<String, Error> {
+    let bytes = decode_base64(data)
+        .ok_or_else(|| Error::Invalid("图片数据不是合法的 base64。".to_owned()))?;
+    if bytes.is_empty() {
+        return Err("剪贴板里的图片是空的。".into());
+    }
+    if bytes.len() > MAX_PASTED_IMAGE_BYTES {
+        return Err(format!("图片超过 {} MB，没有保存。", MAX_PASTED_IMAGE_BYTES >> 20).into());
+    }
+    // 扩展名按文件头判断，比信任前端传的 MIME 可靠。
+    let Some(extension) = image_extension(&bytes) else {
+        return Err("只支持粘贴 PNG、JPEG、GIF、WebP 图片。".into());
+    };
+    let dir = host::fs::plugin_dir()?;
+    let separator = if dir.contains('\\') { "\\" } else { "/" };
+    let path = format!("{dir}{separator}pasted-{}.{extension}", new_id());
+    host::fs::write_bytes(&path, &bytes)?;
+    Ok(path)
+}
+
+/// 按文件头识别图片格式，返回保存用的扩展名。
+fn image_extension(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("jpg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("gif");
+    }
+    if bytes.len() > 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    None
+}
+
+/// 标准 base64 解码：忽略空白和换行，遇到填充符停止；含非法字符时返回 None。
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut lookup = [0xFFu8; 256];
+    for (index, byte) in ALPHABET.iter().enumerate() {
+        lookup[*byte as usize] = index as u8;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(text.len() / 4 * 3);
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for byte in text.bytes() {
+        if byte == b'=' {
+            break;
+        }
+        if matches!(byte, b'\n' | b'\r' | b' ' | b'\t') {
+            continue;
+        }
+        let value = lookup[byte as usize];
+        if value == 0xFF {
+            return None;
+        }
+        buffer = (buffer << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
 }
 
 /// 从 JSON 数组里取出字符串列表（快捷指令拖动后的 id 顺序）。
@@ -1750,6 +1855,31 @@ mod tests {
     }
 
     #[test]
+    fn pasted_images_are_recognized_by_their_header() {
+        assert_eq!(
+            image_extension(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+            Some("png")
+        );
+        assert_eq!(image_extension(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("jpg"));
+        assert_eq!(image_extension(b"GIF89a\x01\x00"), Some("gif"));
+        assert_eq!(image_extension(b"RIFF____WEBPVP8 "), Some("webp"));
+        // 不是图片、太短、空数据都不认。
+        assert_eq!(image_extension(b"hello world"), None);
+        assert_eq!(image_extension(b"RIFF"), None);
+        assert_eq!(image_extension(&[]), None);
+    }
+
+    #[test]
+    fn base64_decoding_matches_the_standard_alphabet() {
+        assert_eq!(decode_base64("aGVsbG8="), Some(b"hello".to_vec()));
+        // 换行和空白被忽略。
+        assert_eq!(decode_base64("aGVs\nbG8h"), Some(b"hello!".to_vec()));
+        assert_eq!(decode_base64(""), Some(Vec::new()));
+        // 非法字符直接判错，不做静默丢弃。
+        assert_eq!(decode_base64("aGV*bG8="), None);
+    }
+
+    #[test]
     fn quick_ids_are_read_from_json_lists() {
         let value: Value = serde_json::from_str(r#"["q1","q2",3]"#).unwrap();
         assert_eq!(string_list(&value), vec!["q1".to_owned(), "q2".to_owned()]);
@@ -1854,6 +1984,47 @@ mod host_tests {
                 .contains(&(WEB_TAB_ID.to_owned(), session.key))
         );
         assert!(mock.timers().keys().all(|id| id == WATCH_TIMER));
+    }
+
+    #[test]
+    fn closing_a_stopped_session_also_closes_its_tab() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        config(&mock);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel
+            .handle(
+                PICKER,
+                ViewEvent::Message(json!({ "op": "select", "id": "a1" }).to_string()),
+                &ctx,
+            )
+            .unwrap();
+        let session = stored_sessions(&mock)[0].clone();
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_message(
+                    session.key.clone(),
+                    json!({ "op": "session-exit", "exitCode": 0 }).to_string(),
+                ),
+                &ctx,
+            )
+            .unwrap();
+        assert!(!stored_sessions(&mock)[0].running);
+
+        mock.answer_next_prompt(Some(&["ok"]));
+        panel
+            .handle(VIEW, ViewEvent::Message(remove_json(&session.id)), &ctx)
+            .unwrap();
+
+        assert!(stored_sessions(&mock).is_empty());
+        assert!(
+            mock.closed_web_tabs()
+                .contains(&(WEB_TAB_ID.to_owned(), session.key.clone()))
+        );
+        assert!(mock.tab_messages().iter().any(|(tab, key, text)| {
+            tab == WEB_TAB_ID && key == &session.key && text.contains("\"shutdown\"")
+        }));
     }
 
     #[test]
@@ -2181,6 +2352,154 @@ mod host_tests {
             saved.iter().map(|command| command.id.as_str()).collect::<Vec<_>>(),
             vec!["q2", "q1"]
         );
+    }
+
+    const PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+    #[test]
+    fn global_search_shortcut_runs_the_ide_find_in_files_action() {
+        let mock =
+            MockHost::install().with_capabilities(&["storage", "project.read", "ide.commands"]);
+        config(&mock);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel
+            .handle(
+                PICKER,
+                ViewEvent::Message(json!({ "op": "select", "id": "a1" }).to_string()),
+                &ctx,
+            )
+            .unwrap();
+        let session = stored_sessions(&mock)[0].clone();
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = calls.clone();
+        mock.on_command("find.inPath", move |arg| {
+            seen.borrow_mut().push(arg.map(str::to_owned));
+            Ok(None)
+        });
+
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_message(
+                    session.key.clone(),
+                    json!({ "op": "global-search" }).to_string(),
+                ),
+                &ctx,
+            )
+            .unwrap();
+
+        assert_eq!(*calls.borrow(), vec![None]);
+    }
+
+    #[test]
+    fn global_search_without_ide_commands_permission_tells_the_terminal() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        config(&mock);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel
+            .handle(
+                PICKER,
+                ViewEvent::Message(json!({ "op": "select", "id": "a1" }).to_string()),
+                &ctx,
+            )
+            .unwrap();
+        let session = stored_sessions(&mock)[0].clone();
+
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_message(
+                    session.key.clone(),
+                    json!({ "op": "global-search" }).to_string(),
+                ),
+                &ctx,
+            )
+            .unwrap();
+
+        assert!(mock.tab_messages().iter().any(|(tab, key, text)| {
+            tab == WEB_TAB_ID
+                && key == &session.key
+                && text.contains("\"op\":\"toast\"")
+                && text.contains("全局搜索")
+        }));
+    }
+
+    #[test]
+    fn pasting_an_image_saves_it_in_the_plugin_directory() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        config(&mock);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel
+            .handle(
+                PICKER,
+                ViewEvent::Message(json!({ "op": "select", "id": "a1" }).to_string()),
+                &ctx,
+            )
+            .unwrap();
+        let session = stored_sessions(&mock)[0].clone();
+
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_message(
+                    session.key.clone(),
+                    json!({ "op": "paste-image", "mime": "image/png", "data": PNG_BASE64 })
+                        .to_string(),
+                ),
+                &ctx,
+            )
+            .unwrap();
+
+        let reply = mock
+            .tab_messages()
+            .iter()
+            .filter(|(tab, key, text)| {
+                tab == WEB_TAB_ID && key == &session.key && text.contains("image-path")
+            })
+            .last()
+            .map(|(_, _, text)| serde_json::from_str::<Value>(text).unwrap())
+            .expect("image-path 回执");
+        let path = reply["path"].as_str().unwrap();
+        // 落在插件私有目录，不需要任何 fs.* 授权。
+        assert_eq!(path.rsplit_once('/').unwrap().0, "/openidea/plugin-data/mock/files");
+        assert!(path.ends_with(".png"), "{path}");
+        let saved = host::fs::read_bytes(path).unwrap();
+        assert_eq!(saved, decode_base64(PNG_BASE64).unwrap());
+    }
+
+    #[test]
+    fn pasting_something_that_is_not_an_image_is_refused() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        config(&mock);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel
+            .handle(
+                PICKER,
+                ViewEvent::Message(json!({ "op": "select", "id": "a1" }).to_string()),
+                &ctx,
+            )
+            .unwrap();
+        let session = stored_sessions(&mock)[0].clone();
+
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_message(
+                    session.key.clone(),
+                    json!({ "op": "paste-image", "mime": "text/plain", "data": "aGVsbG8=" })
+                        .to_string(),
+                ),
+                &ctx,
+            )
+            .unwrap();
+
+        assert!(mock.tab_messages().iter().any(|(tab, key, text)| {
+            tab == WEB_TAB_ID && key == &session.key && text.contains("image-error")
+        }));
     }
 
     #[test]

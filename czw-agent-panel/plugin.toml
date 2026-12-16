@@ -16,6 +16,8 @@ activation = ["on-view:agent-sessions"]
 required = ["storage", "project.read"]
 # Web Tab 的 PTY 直接启动已获授权的智能体；未授权时 terminal.html 依次尝试这些 shell。
 optional = [
+  # 终端页把全局搜索等 IDE 快捷键转给宿主执行（host::execute_command）。
+  "ide.commands",
   "process:claude",
   "process:codex",
   "process:codebuddy",
@@ -42,6 +44,9 @@ optional = [
   "process:pwsh",
   "process:powershell",
 ]
+
+[capabilities.reasons]
+"ide.commands" = "终端里的全局搜索快捷键（Ctrl+Shift+F / ⌘⇧F）需要调用 IDE 的「在文件中查找」动作；不授权时插件仍可正常使用，只是终端内不会响应这些 IDE 快捷键。"
 
 [[contributes.views]]
 id = "agent-sessions"
