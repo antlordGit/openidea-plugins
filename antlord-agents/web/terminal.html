@@ -9,7 +9,20 @@
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
   html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
-  body { color: var(--openidea-fg, #d7dae0); background: var(--openidea-bg, #1e1e1e); font-family: var(--openidea-font-ui, sans-serif); }
+  /* 终端固定使用暗色主题（与系统终端一致），不跟随 IDE 的亮色主题。
+     同时覆盖页面内的主题变量，保证浮层、光标等控件也保持暗色观感。 */
+  body {
+    --openidea-bg: #000000;
+    --openidea-bg-elevated: rgba(24, 26, 30, .82);
+    --openidea-fg: #d7dae0;
+    --openidea-fg-strong: #e6eaf2;
+    --openidea-fg-muted: #9da3ad;
+    --openidea-fg-faint: #7a8290;
+    --openidea-accent: #4c8dff;
+    color: #d7dae0;
+    background: #000000;
+    font-family: var(--openidea-font-ui, sans-serif);
+  }
   .terminal-page { position: relative; display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0; }
   /* 终端占满整个 Web Tab：顶部不再有标题/状态栏。 */
   #terminal { flex: 1 1 auto; min-height: 0; }
@@ -17,6 +30,23 @@
      放在 #terminal 上会被算漏（多算一行，底部被截）；底部略多留一点空间。 */
   .xterm { height: 100%; padding: 8px 10px 16px; }
   .xterm-viewport { overflow-y: auto !important; }
+  /* 我发送的指令（TUI 用户消息）：黑底上的深色浮起块，亮色文字、圆角收边，
+     左侧一道 CodeBuddy 品牌绿细条，和终端里其它内容拉开层次。 */
+  #terminal .xterm-rows > div > span:is([style*="background-color:#d9d9d9"], [style*="background-color: rgb(217, 217, 217)"], [style*="background-color:#303030"], [style*="background-color: rgb(48, 48, 48)"]) {
+    background-color: #262a31 !important;
+    color: #f2f4f7 !important;
+    font-weight: 500;
+  }
+  #terminal .xterm-rows > div > span:is([style*="background-color:#d9d9d9"], [style*="background-color: rgb(217, 217, 217)"], [style*="background-color:#303030"], [style*="background-color: rgb(48, 48, 48)"]):first-child {
+    border-radius: 6px 0 0 6px;
+    box-shadow: inset 2px 0 0 0 #28b894;
+  }
+  #terminal .xterm-rows > div > span:is([style*="background-color:#d9d9d9"], [style*="background-color: rgb(217, 217, 217)"], [style*="background-color:#303030"], [style*="background-color: rgb(48, 48, 48)"]):last-child {
+    border-radius: 0 6px 6px 0;
+  }
+  #terminal .xterm-rows > div > span:is([style*="background-color:#d9d9d9"], [style*="background-color: rgb(217, 217, 217)"], [style*="background-color:#303030"], [style*="background-color: rgb(48, 48, 48)"]):first-child:last-child {
+    border-radius: 6px;
+  }
 
   /* 快捷指令浮层：深色玻璃拟态。
      层次 = 半透明底色 + 自上而下的高光渐变 + 背景模糊 + 高光内描边 + 多层投影。
@@ -1349,7 +1379,14 @@
       fontSize: 16,
       lineHeight: 2,
       fontFamily: "'JetBrains Mono', var(--openidea-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)",
-      theme: { background: "#00000000", foreground: "var(--openidea-fg, #d7dae0)" },
+      /* 固定的暗色主题实体色：TUI 通过 OSC 10/11 查询前景/背景色，
+         必须返回具体颜色，否则在亮色 IDE 下会被误判成暗色背景而输出浅色文字。 */
+      theme: {
+        background: "#000000",
+        foreground: "#d7dae0",
+        cursor: "#d7dae0",
+        cursorAccent: "#000000",
+      },
     });
     state.fit = new FitAddon.FitAddon();
     state.terminal.loadAddon(state.fit);
