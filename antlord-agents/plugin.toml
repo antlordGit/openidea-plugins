@@ -1,6 +1,6 @@
 id = "antlord.agent-panel"
 name = "antlord-agents"
-version = "0.1.6"
+version = "0.1.7"
 description = "侧边栏antlord-agents：为 Claude Code 等 CLI 智能体配置名称、命令和参数，一键打开终端启动，并按项目隔离管理会话；终端里还能放一条条可拖动排序的快捷指令。"
 # 概览 / 新功能写成长文档（Markdown），只提供中文版，各语言界面统一显示这份内容。
 description-file = "docs/overview.md"
@@ -33,7 +33,7 @@ optional = [
 ]
 
 [capabilities.reasons]
-"ide.commands" = "终端里的全局搜索快捷键（Ctrl+Shift+F / ⌘⇧F）需要调用 IDE 的「在文件中查找」动作；不授权时插件仍可正常使用，只是终端内不会响应这些 IDE 快捷键。"
+"ide.commands" = "终端里的 IDE 快捷键（Ctrl+Shift+F / ⌘⇧F 打开「在文件中查找」，双击 Shift 打开「Search Everywhere」）需要调用 IDE 动作；不授权时插件仍可正常使用，只是终端内不会响应这些 IDE 快捷键。"
 
 [[contributes.views]]
 id = "agent-sessions"
