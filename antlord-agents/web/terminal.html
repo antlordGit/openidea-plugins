@@ -198,6 +198,60 @@
     box-shadow: 0 0 0 1px rgba(76, 141, 255, .5), 0 0 12px -2px rgba(76, 141, 255, .55);
   }
 
+  /* 回到底部按钮：向上翻看历史时出现在终端底部居中 */
+  .scroll-bottom {
+    position: absolute; left: 50%; bottom: 20px; z-index: 6;
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 32px; height: 32px; padding: 0;
+    border-radius: 999px;
+    color: var(--openidea-fg-muted, #9da3ad);
+    background:
+      linear-gradient(180deg, rgba(255, 255, 255, .08), rgba(255, 255, 255, .02) 46%, rgba(0, 0, 0, .12)),
+      var(--openidea-bg-elevated, rgba(24, 26, 30, .82));
+    border: 1px solid rgba(255, 255, 255, .12);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, .1),
+      0 8px 20px -8px rgba(0, 0, 0, .65),
+      0 2px 6px rgba(0, 0, 0, .35);
+    backdrop-filter: blur(16px) saturate(160%);
+    -webkit-backdrop-filter: blur(16px) saturate(160%);
+    cursor: pointer; user-select: none;
+    transform: translateX(-50%);
+    transition: color .16s ease, border-color .16s ease, box-shadow .16s ease, transform .16s ease;
+  }
+  .scroll-bottom[hidden] { display: none; }
+  .scroll-bottom:hover {
+    color: var(--openidea-fg, #d7dae0);
+    border-color: rgba(255, 255, 255, .22);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, .14),
+      0 12px 26px -10px rgba(0, 0, 0, .7),
+      0 2px 6px rgba(0, 0, 0, .4);
+  }
+  .scroll-bottom:active { transform: translateX(-50%) scale(.94); }
+  .scroll-bottom:focus-visible {
+    outline: none;
+    border-color: var(--openidea-accent, #4c8dff);
+    box-shadow: 0 0 0 2px rgba(76, 141, 255, .35);
+  }
+
+  /* 输入光标：TUI 会隐藏终端硬件光标，终端聚焦时在光标所在格叠加一条闪烁光标。
+     白色竖线在 TUI 自己绘制的反色块上看不出来，只在光标缺失时显形。 */
+  .input-caret {
+    position: absolute; z-index: 4;
+    width: 2px;
+    background: var(--openidea-fg-strong, #f2f4f8);
+    border-radius: 1px;
+    box-shadow: 0 0 6px rgba(255, 255, 255, .45);
+    pointer-events: none;
+    animation: input-caret-blink 1s step-end infinite;
+  }
+  .input-caret[hidden] { display: none; }
+  @keyframes input-caret-blink {
+    0%, 49% { opacity: 1; }
+    50%, 100% { opacity: 0; }
+  }
+
   /* 命令历史：右上角的时钟按钮，点开后列出执行过的命令 */
   .history-toggle {
     position: absolute; top: 10px; right: 14px; z-index: 7;
@@ -272,6 +326,7 @@
   @media (prefers-reduced-motion: reduce) {
     .quick, .grip, .chip, .history-toggle { transition: none; }
     .chip:hover, .chip:active, .chip.dragging, .grip:active { transform: none; }
+    .input-caret { animation: none; }
   }
 </style>
 </head>
@@ -279,6 +334,12 @@
 <div class="terminal-page">
   <div class="quick" id="quick" hidden></div>
   <div class="tip" id="tip" hidden></div>
+  <div class="input-caret" id="input-caret" hidden></div>
+  <div class="scroll-bottom" id="scroll-bottom" role="button" tabindex="0" title="滚动到底部" aria-label="滚动到底部" hidden>
+    <svg viewBox="0 0 1024 1024" width="15" height="15" fill="currentColor" aria-hidden="true">
+      <path d="M468.7 584.1c24.5 24 64.3 24 88.8 0l448-436.4c24.5-24 24.5-62.8 0-86.7-24.5-24-64.3-24-88.8 0L513.1 454.1 109.5 61C85 37 45.2 37 20.7 61s-24.5 62.8 0 86.7l448 436.4z m448.1-144.7L513.1 832.5 109.5 439.4c-24.5-24-64.3-24-88.8 0s-24.5 62.8 0 86.7l448 436.4c24.5 24 64.3 24 88.8 0l448-436.4c24.5-24 24.5-62.8 0-86.7-24.4-24-64.2-24-88.7 0z"></path>
+    </svg>
+  </div>
   <div class="history-toggle" id="history-toggle" role="button" tabindex="0" title="命令历史" aria-label="命令历史" aria-expanded="false">
     <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <circle cx="8" cy="8" r="5.6"></circle>
@@ -299,6 +360,8 @@
   const IS_WINDOWS = /Win/i.test((navigator && (navigator.platform || navigator.userAgent)) || "");
   const quickEl = document.getElementById("quick");
   const tipEl = document.getElementById("tip");
+  const scrollBottomEl = document.getElementById("scroll-bottom");
+  const inputCaretEl = document.getElementById("input-caret");
   const historyToggleEl = document.getElementById("history-toggle");
   const historyEl = document.getElementById("history");
   const historyListEl = document.getElementById("history-list");
@@ -587,6 +650,8 @@
     state.fit.fit();
     const { cols, rows } = dimensions();
     post({ op: "pty-resize", sessionId: state.sid, cols, rows });
+    updateScrollBottom();
+    updateInputCaret();
   };
   // 把键盘焦点交给终端：新开/重开页面、切回标签后都能直接打字，不用先点一下终端。
   // 页面在沙箱 iframe 里，宿主的编辑器只把焦点放在外层容器上；先让 iframe 窗口自己
@@ -597,6 +662,7 @@
       try { window.focus(); } catch (_) { /* 忽略：宿主可能不允许 */ }
     }
     state.terminal.focus();
+    updateInputCaret();
   };
   // 点一下快捷指令：先清掉输入框里已有的文字，再输入命令，最后单独补一次回车立即执行。
   const runQuick = (command) => {
@@ -1155,6 +1221,69 @@
     if (otherFile || hasFilesType || !imageFile) toast("正在读取剪贴板文件…");
   }, true);
 
+  // 回到底部按钮：只要终端没有停在底部就显示。
+  // 优先看 DOM 视口实际滚动位置（切窗口/页面恢复时 xterm 的 viewportY 可能短暂滞后），
+  // 再结合 buffer 状态兜底，避免从别的窗口切回来时按钮先消失再出现。
+  const isScrolledUp = () => {
+    const buffer = state.terminal && state.terminal.buffer && state.terminal.buffer.active;
+    if (buffer && buffer.viewportY < buffer.baseY) return true;
+    const viewport = document.querySelector("#terminal .xterm-viewport");
+    if (viewport && viewport.scrollHeight > viewport.clientHeight + 1) {
+      return viewport.scrollTop + viewport.clientHeight < viewport.scrollHeight - 2;
+    }
+    return false;
+  };
+  const updateScrollBottom = () => {
+    if (!state.terminal) { scrollBottomEl.hidden = true; return; }
+    scrollBottomEl.hidden = !isScrolledUp();
+  };
+  // 窗口/标签切回时，视口滚动位置可能异步恢复，补几次检查。
+  const scheduleScrollBottomCheck = () => {
+    updateScrollBottom();
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(updateScrollBottom);
+    window.setTimeout(updateScrollBottom, 120);
+    window.setTimeout(updateScrollBottom, 400);
+  };
+  // 输入光标：终端聚焦时在 xterm 光标所在格显示可见光标，滚动到视口外或失焦时隐藏。
+  const updateInputCaret = () => {
+    const term = state.terminal;
+    const element = term && term.element;
+    const buffer = term && term.buffer && term.buffer.active;
+    const screen = element && element.querySelector(".xterm-screen");
+    if (!element || !element.classList.contains("focus") || !document.hasFocus() || !buffer || !screen) {
+      inputCaretEl.hidden = true;
+      return;
+    }
+    const rows = Math.max(1, term.rows || 1);
+    const cols = Math.max(1, term.cols || 1);
+    const viewRow = buffer.baseY + buffer.cursorY - buffer.viewportY;
+    if (viewRow < 0 || viewRow >= rows) { inputCaretEl.hidden = true; return; }
+    const page = document.querySelector(".terminal-page");
+    if (!page) { inputCaretEl.hidden = true; return; }
+    const pageRect = page.getBoundingClientRect();
+    const screenRect = screen.getBoundingClientRect();
+    if (screenRect.width <= 0 || screenRect.height <= 0) { inputCaretEl.hidden = true; return; }
+    const cellW = screenRect.width / cols;
+    const cellH = screenRect.height / rows;
+    const col = Math.min(Math.max(buffer.cursorX || 0, 0), cols - 1);
+    inputCaretEl.style.left = (screenRect.left - pageRect.left + col * cellW) + "px";
+    inputCaretEl.style.top = (screenRect.top - pageRect.top + viewRow * cellH + cellH * 0.1) + "px";
+    inputCaretEl.style.height = Math.max(8, cellH * 0.8) + "px";
+    inputCaretEl.hidden = false;
+  };
+  scrollBottomEl.addEventListener("click", () => {
+    if (!state.terminal) return;
+    state.terminal.scrollToBottom();
+    updateScrollBottom();
+    focusTerminal();
+  });
+  scrollBottomEl.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      scrollBottomEl.click();
+    }
+  });
+
   // 普通鼠标只有纵向滚轮：滚轮在指令条上时改成横向滚动。
   quickEl.addEventListener("wheel", (event) => {
     const scroller = quickEl.querySelector(".chips");
@@ -1188,7 +1317,7 @@
       const visible = !!(snapshot && snapshot.visible);
       const shown = tabVisible === false && visible;
       tabVisible = visible;
-      if (shown) focusTerminal();
+      if (shown) { focusTerminal(); scheduleScrollBottomCheck(); updateInputCaret(); }
     });
   }
   window.addEventListener("resize", fitAndResize);
@@ -1197,10 +1326,18 @@
     if (state.ended) return;
     post({ op: "quick-load" });
     focusTerminal();
+    scheduleScrollBottomCheck();
+    updateInputCaret();
   });
+  // 失焦时收起自绘光标。
+  window.addEventListener("blur", updateInputCaret);
   // 从别的标签切回来（页面重新可见）时同样聚焦终端。
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) focusTerminal();
+    if (!document.hidden) {
+      focusTerminal();
+      scheduleScrollBottomCheck();
+      updateInputCaret();
+    }
   });
 
   const boot = async () => {
@@ -1219,10 +1356,29 @@
     state.terminal.open(document.getElementById("terminal"));
     state.fit.fit();
     state.terminal.onData((data) => sendInput(data));
+    state.terminal.onScroll(() => { updateScrollBottom(); updateInputCaret(); });
+    if (typeof state.terminal.onWriteParsed === "function") {
+      state.terminal.onWriteParsed(() => { updateScrollBottom(); updateInputCaret(); });
+    }
+    if (typeof state.terminal.onRender === "function") {
+      state.terminal.onRender(() => { updateScrollBottom(); updateInputCaret(); });
+    }
+    if (typeof state.terminal.onCursorMove === "function") state.terminal.onCursorMove(updateInputCaret);
+    if (typeof state.terminal.onResize === "function") {
+      state.terminal.onResize(() => { updateScrollBottom(); updateInputCaret(); });
+    }
+    if (typeof state.terminal.onFocus === "function") state.terminal.onFocus(updateInputCaret);
+    if (typeof state.terminal.onBlur === "function") state.terminal.onBlur(updateInputCaret);
+    const viewport = state.terminal.element && state.terminal.element.querySelector(".xterm-viewport");
+    if (viewport) viewport.addEventListener("scroll", updateScrollBottom, { passive: true });
     // 宿主注入的 frame-bridge 在首次按键时会把焦点交给 [autofocus] 元素：
     // 标在 xterm 的输入框上，WebKit 忽略未交互前的 focus() 时也能靠它兜底。
     const helper = document.querySelector(".xterm-helper-textarea");
-    if (helper) helper.setAttribute("autofocus", "");
+    if (helper) {
+      helper.setAttribute("autofocus", "");
+      helper.addEventListener("focus", updateInputCaret);
+      helper.addEventListener("blur", updateInputCaret);
+    }
     // 页面一打开就把焦点给终端，新建/重开会话后不用先点一下终端才能输入。
     focusTerminal();
     const tab = await window.openidea.tab.get();
