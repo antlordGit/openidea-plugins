@@ -88,9 +88,17 @@ openidea-plugin link antlord-agents     # 然后在设置 › 插件里授权
 - 历史按会话持久化在插件存储里（`history:<会话 key>`，最多 500 条），关闭终端后重新打开该会话仍然保留；
   重开后点击历史指令会在当前终端 scrollback 中按命令文本重新寻找并滚动到回显位置；如果旧输出已经超出 scrollback 或当前 CLI 没有重放，则弹轻提示说明无法定位；删除会话时一并清除该会话的历史。
 
+## 回车发送与 Shift+Enter 换行
+
+终端里按 `Enter` 提交指令；按 `Shift+Enter` 在 TUI 输入框内插入换行，不会提交。实现上在页面捕获阶段拦截 `Shift+Enter`，发送 kitty 键盘协议的 `\x1b[13;2u` 序列（xterm 默认会把两者都发成 `\r`）。
+
+## 选中文本删除
+
+输入命令时可以用鼠标选中输入行里的一段文本，按 `Backspace` 或 `Delete` 只删除选中的部分，不会清掉整行。实现上把选择范围转换成 TUI 的光标移动与 `Delete` 按键，所以适用于带真彩色和光标定位的命令行界面；在其它输出行上选中文本后按键仍是普通终端行为。
+
 ## 全局搜索快捷键
 
-终端页面里按 `Ctrl+Shift+F`（macOS 上同时兼容 `⌘⇧F`）会调用 IDE 自带的「在文件中查找」动作，和在其他编辑器里按下时一样弹出全局搜索框。快捷键在页面捕获阶段先接住，不会送进 PTY，也不会被 xterm 吞掉；它需要插件获得 `ide.commands` 权限，未授权时终端底部会给出提示。
+终端页面里按 `Ctrl+Shift+F`（macOS 上同时兼容 `⌘⇧F`）会调用 IDE 自带的「在文件中查找」动作；连续按两次 `Shift` 会调用 IDE 的「Search Everywhere」。此外，终端还转发一组不与命令行输入冲突的 OpenIDE 快捷键：`⌘/Ctrl+P`（跳到文件）、`⌘/Ctrl+Shift+P` 或 `⌘/Ctrl+Shift+A`（查找动作）、`⌘/Ctrl+Shift+O`（跳到符号）、`⌘/Ctrl+S`（保存）、`⌘/Ctrl+Shift+S`（另存为）、`⌘/Ctrl+F`（文件内查找）、`⌘/Ctrl+G`（跳到行）、`⌘/Ctrl+R`（运行）、`F11`（全屏），macOS 上还支持 `⌘O`、`⌘W`、`⌘,`、`⌘ + 反引号` 等。方向键、`Tab`、`Enter`、`Esc` 以及 `Ctrl+A/C/V/Z` 等终端输入必需的按键仍交给 CLI/TUI。所有转发都需要 `ide.commands` 权限，未授权时终端底部会给出提示。
 
 ## 图标
 

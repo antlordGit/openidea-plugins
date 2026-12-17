@@ -295,6 +295,12 @@ impl Plugin for AgentPanel {
                     match message["op"].as_str() {
                         Some("session-exit") => changed |= mark_session_stopped(ctx, &key),
                         Some("global-search") => open_global_search(&key),
+                        Some("search-everywhere") => open_search_everywhere(&key),
+                        Some("ide-shortcut") => {
+                            if let Some(command) = json_string_field(data, "command") {
+                                run_ide_command(&key, &command, "IDE 功能");
+                            }
+                        }
                         Some("rename") => {
                             if let Some(title) = message["title"].as_str() {
                                 let _ = self.rename_by_key(&key, title, ctx);
@@ -312,16 +318,25 @@ impl Plugin for AgentPanel {
     }
 }
 
-/// 在终端页面按下全局搜索快捷键时，执行 IDE 自带的「在文件中查找」动作。
+/// 在终端页面按下 IDE 快捷键时，执行对应的 IDE 动作。
 /// 执行 IDE 动作需要 `ide.commands` 权限；未授权或执行失败时在终端底部给出提示。
-fn open_global_search(key: &str) {
-    if host::execute_command("find.inPath", None).is_err() {
-        let _ = host::post_tab_message(
-            WEB_TAB_ID,
-            key,
-            r#"{"op":"toast","message":"无法打开全局搜索，请在设置 › 插件中允许 antlord-agents 运行 IDE 命令。","tone":"error"}"#,
+fn run_ide_command(key: &str, command: &str, label: &str) {
+    if host::execute_command(command, None).is_err() {
+        let message = format!(
+            r#"{{"op":"toast","message":"无法打开{}，请在设置 › 插件中允许 antlord-agents 运行 IDE 命令。","tone":"error"}}"#,
+            label
         );
+        let _ = host::post_tab_message(WEB_TAB_ID, key, &message);
     }
+}
+
+fn open_global_search(key: &str) {
+    run_ide_command(key, "find.inPath", "全局搜索");
+}
+
+/// 终端页面双击 Shift 时执行 OpenIDE 的「Search Everywhere」动作。
+fn open_search_everywhere(key: &str) {
+    run_ide_command(key, "navigate.searchEverywhere", "全局搜索");
 }
 
 /// Web Tab 自己拥有 PTY；页面发出退出消息或标签被用户关闭时更新面板状态。
@@ -475,6 +490,14 @@ impl Views for AgentPanel {
                             }
                             // 终端里的全局搜索快捷键：调用 IDE 自带的「在文件中查找」。
                             Some("global-search") => open_global_search(&message.key),
+                            // 终端里双击 Shift：调用 IDE 自带的「Search Everywhere」。
+                            Some("search-everywhere") => open_search_everywhere(&message.key),
+                            // 终端里的其它 OpenIDE 快捷键：调用对应的 IDE 动作。
+                            Some("ide-shortcut") => {
+                                if let Some(command) = value["command"].as_str() {
+                                    run_ide_command(&message.key, command, "IDE 功能");
+                                }
+                            }
                             // 终端页面打开或重新获得焦点时，拉一次最新的快捷指令。
                             Some("quick-load") => {
                                 let payload = quick_commands_message();

@@ -1323,6 +1323,41 @@
     scroller.scrollLeft += event.deltaY;
   }, { passive: false });
 
+  // 常用的 OpenIDE 快捷键：终端页在沙箱 iframe 里，xterm 会先接住按键，
+  // 所以在捕获阶段匹配这些组合并交给插件调用 IDE 动作。终端输入必需的组合
+  // （方向键、Tab、Enter、Esc、Ctrl+A/C/V/Z 等）不在此表，仍由 CLI/TUI 处理。
+  const ideShortcuts = [
+    { key: "p", command: "navigate.gotoFile", macOnly: true },
+    { key: "p", shift: true, command: "navigate.findAction" },
+    { key: "a", shift: true, command: "navigate.findAction" },
+    { key: "o", command: "file.openFile", macOnly: true },
+    { key: "o", shift: true, command: "navigate.gotoSymbol" },
+    { key: "s", command: "file.save", macOnly: true },
+    { key: "s", shift: true, command: "file.saveAs" },
+    { key: "f", command: "find.inFile", macOnly: true },
+    { key: "g", command: "navigate.gotoLine", macOnly: true },
+    { key: "r", command: "run.run", macOnly: true },
+    { key: "w", command: "editor.closeTab", macOnly: true },
+    { key: ",", command: "file.settings", macOnly: true },
+    { key: "`", command: "window.nextTab", macOnly: true },
+    { key: "F11", command: "window.toggleFullScreen" },
+  ];
+  const isMacPlatform = /Mac/i.test((navigator && (navigator.platform || navigator.userAgent)) || "");
+  window.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.altKey || event.repeat) return;
+    const modified = isMacPlatform
+      ? event.metaKey && !event.ctrlKey
+      : event.ctrlKey && !event.metaKey;
+    if (!modified) return;
+    const key = event.key && event.key.length === 1 ? event.key.toLowerCase() : event.key;
+    const shortcut = ideShortcuts.find((item) =>
+      item.key === key && !!item.shift === !!event.shiftKey && (!item.macOnly || isMacPlatform));
+    if (!shortcut) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    post({ op: "ide-shortcut", command: shortcut.command });
+  }, true);
+
   // 全局搜索：macOS 是 ⌘⇧F，Windows/Linux 是 Ctrl+Shift+F，这里两种都接住。
   // 终端页面在沙箱 iframe 里，xterm 会先看到按键；在捕获阶段拦截，避免被它吞掉，
   // 再交给插件调用 IDE 的「在文件中查找」动作（需要 ide.commands 权限）。
@@ -1337,6 +1372,130 @@
     event.preventDefault();
     event.stopImmediatePropagation();
     post({ op: "global-search" });
+  }, true);
+
+  // 双击 Shift：OpenIDE 的 Search Everywhere 快捷键。终端页在沙箱 iframe 里，
+  // xterm 会先收到按键，所以这里识别连续两次独立按下的 Shift 并交给插件执行 IDE 命令。
+  let lastShiftTime = 0;
+  window.addEventListener("keydown", (event) => {
+    if (event.isComposing) return;
+    const isShift = !event.repeat && !event.ctrlKey && !event.altKey && !event.metaKey &&
+      (event.key === "Shift" || event.code === "ShiftLeft" || event.code === "ShiftRight");
+    if (!isShift) {
+      // Shift 与其它键组合（如 Shift+F）不算一次独立的 Shift 按下。
+      lastShiftTime = 0;
+      return;
+    }
+    const now = Date.now();
+    if (lastShiftTime && now - lastShiftTime <= 450) {
+      lastShiftTime = 0;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      post({ op: "search-everywhere" });
+      return;
+    }
+    lastShiftTime = now;
+  }, true);
+  window.addEventListener("blur", () => { lastShiftTime = 0; });
+
+  // 回车发送、Shift+Enter 换行：xterm 默认会把 Shift+Enter 也发成 \r 直接提交，
+  // 这里捕获后改发 kitty 键盘协议的 Shift+Enter 序列，让 TUI 在输入框里插入换行。
+  window.addEventListener("keydown", (event) => {
+    if (event.isComposing) return;
+    if (event.key !== "Enter" || !event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (!state.ended) sendInput("\x1b[13;2u");
+  }, true);
+
+  // 输入命令时选中一段文本后按 Backspace/Delete：只删除选中的输入内容。
+  // TUI 的输入行画在终端缓冲区里，鼠标选中只能选中屏幕上的字符；这里把选择范围
+  // 转成 TUI 的光标移动 + Delete 按键，避免 Ctrl+U 那样清掉整行。
+  const deleteSelectionInInput = () => {
+    const term = state.terminal;
+    if (!term || state.ended || !term.hasSelection() || typeof term.getSelectionPosition !== "function") return false;
+    const pos = term.getSelectionPosition();
+    const buffer = term.buffer && term.buffer.active;
+    if (!pos || !buffer || typeof buffer.getLine !== "function") return false;
+    const startY = pos.start.y;
+    const endY = pos.end.y;
+    const startX = Math.min(pos.start.x, pos.end.x);
+    const endX = Math.max(pos.start.x, pos.end.x);
+    // 多行选区文本里包含换行符，删除时换行也要算一个字符；
+    // TUI 还会在续行行首画 2 个空格的缩进，这部分不属于输入内容，需要从选区文本里去掉。
+    const rawSelected = String(term.getSelection() || "").replace(/\r\n/g, "\n");
+    const selectedText = rawSelected
+      .split("\n")
+      .map((line, index) => index === 0 ? line : line.replace(/^ {2}/, ""))
+      .join("\n");
+    let count = Array.from(selectedText).length;
+    if (!count) return false;
+    // 找到 TUI 自绘的输入光标（反色单元格），限定在选区附近，避免误取其它反色 UI。
+    let caret = null;
+    for (let y = startY; y <= endY + 2; y += 1) {
+      const data = buffer.getLine(y);
+      if (!data) continue;
+      for (let column = 0; column < (term.cols || 0); column += 1) {
+        const cell = data.getCell(column);
+        if (cell && typeof cell.isInverse === "function" && cell.isInverse()) {
+          caret = { x: column, y, cell, data };
+        }
+      }
+    }
+    if (!caret) {
+      const inputLine = buffer.baseY + buffer.cursorY;
+      caret = { x: buffer.cursorX, y: inputLine, cell: null, data: buffer.getLine(inputLine) };
+    }
+    if (caret.y < startY || caret.y > endY + 1) return false;
+    // xterm 坐标按单元格算，TUI 方向键按字符算；宽字符续格不计入字符序号。
+    const charIndexAtCell = (data, cellX) => {
+      if (!data) return cellX;
+      let index = 0;
+      const target = Math.min(Math.max(cellX, 0), term.cols || cellX);
+      for (let column = 0; column < target; column += 1) {
+        const cell = data.getCell(column);
+        if (!cell) { index += 1; continue; }
+        if (cell.getWidth() === 0) continue;
+        index += Array.from(cell.getChars() || " ").length;
+      }
+      return index;
+    };
+    // 光标画成反色空格且落在选区末尾时，这个空格只是占位，不属于输入内容。
+    if (caret.y === endY && caret.x >= startX && caret.x < endX && caret.cell &&
+        !String(caret.cell.getChars() || "").trim() && count > 0) count -= 1;
+    const startLineData = buffer.getLine(startY);
+    const startLineText = startLineData && typeof startLineData.translateToString === "function"
+      ? startLineData.translateToString(true)
+      : "";
+    const firstSelectedLine = selectedText.split("\n")[0];
+    // 去掉 TUI 画在行首的固定 2 格提示符/缩进，保留用户输入自己的前导空格。
+    const inputLineText = startLineText.startsWith(">")
+      ? startLineText.slice(1).replace(/^ /, "")
+      : startLineText.replace(/^ {2}/, "");
+    const matched = firstSelectedLine ? inputLineText.indexOf(firstSelectedLine) : -1;
+    let startInInput = matched >= 0 ? matched : charIndexAtCell(startLineData, startX);
+    const vertical = caret.y - startY;
+    const keyList = [];
+    for (let index = 0; index < Math.abs(vertical); index += 1) keyList.push(vertical > 0 ? "\x1b[A" : "\x1b[B");
+    // 先回到当前输入行首，再按字符数右移到选区起点，避开跨行时光标列被 clamp 的问题。
+    keyList.push("\x1b[H");
+    for (let index = 0; index < startInInput; index += 1) keyList.push("\x1b[C");
+    for (let index = 0; index < count; index += 1) keyList.push("\x1b[3~");
+    term.clearSelection();
+    // TUI 每次 stdin 数据只解析一个按键序列，必须逐条发送，不能拼接成一次写入。
+    keyList.forEach((key, index) => {
+      window.setTimeout(() => {
+        if (!state.ended) sendInput(key);
+      }, index * 12);
+    });
+    focusTerminal();
+    return true;
+  };
+  window.addEventListener("keydown", (event) => {
+    if (event.key !== "Backspace" && event.key !== "Delete") return;
+    if (!deleteSelectionInInput()) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
   }, true);
 
   window.openidea.onMessage(handleHostMessage);
