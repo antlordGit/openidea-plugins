@@ -15,8 +15,8 @@ openidea-plugin link antlord-agents     # 然后在设置 › 插件里授权
 权限：
 
 - `storage`、`project.read`（必选，低风险）：保存配置与会话、读取项目根目录。
-- `process:<命令>`（可选，高风险）：清单只声明插件实际使用的进程：内置识别的 `claude`、`codex`、`codebuddy`，以及 shell 退路 `zsh`、`bash`、`sh`、`pwsh`、`powershell`；透明代理由已授权 shell 启动，不单独增加进程权限。
-  - 其他自定义智能体命令无需单独声明 `process:<命令>`，可通过已授权的 shell 和透明代理启动。
+- `process:<命令>`（可选，高风险）：清单只声明 shell：`zsh`、`bash`、`sh`、`pwsh`、`powershell`。透明代理和 shell 退路都经这些 shell 运行，授权本机已有的任意一个即可。
+  - 智能体命令（`claude`、`codex`、`codebuddy` 及自定义命令）无需单独声明 `process:<命令>`，都经已授权的 shell 和透明代理启动。
 - `ide.commands`（可选，高风险）：让终端页面里的全局搜索快捷键调用 IDE 自带的「在文件中查找」动作；未授权时终端仍可正常使用，只是不会响应这个快捷键。
 
 ## 用法
@@ -115,6 +115,8 @@ claude / codebuddy 另外还会从各自的 `custom-title.json` 轮询同步标�
 | 文件 | 作用 |
 | --- | --- |
 | `plugin.toml` | API 1.23、Web Tab、面板、配置对话框、命令和权限声明 |
+| `docs/overview.md` / `overview.en.md` | 设置与市场里的「概览」长文档（`description-file`，中英两份） |
+| `docs/change-notes.md` / `change-notes.en.md` | 设置与市场里的「新功能」发布说明（`change-notes-file`，中英两份） |
 | `src/lib.rs` | 会话存储、Web Tab 生命周期、恢复、标题同步、快捷指令和面板消息处理 |
 | `web/terminal.html` | 主体区域终端页面：xterm.js、PTY 消息桥接、透明代理连接、shell 退路、可拖动的快捷指令浮层 |
 | `web/pty-broker.py` | 透明 PTY 代理：保留智能体进程并原样转发终端字节，页面重建后可重新连接 |

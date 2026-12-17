@@ -1,7 +1,13 @@
 id = "antlord.agent-panel"
 name = "antlord-agents"
-version = "0.1.4"
+version = "0.1.5"
 description = "侧边栏antlord-agents：为 Claude Code 等 CLI 智能体配置名称、命令和参数，一键打开终端启动，并按项目隔离管理会话；终端里还能放一条条可拖动排序的快捷指令。"
+# 概览 / 新功能写成长文档（Markdown），同目录的 <stem>.<tag>.<ext> 提供其他语言，
+# 见 docs/overview.md 与 docs/overview.en.md、docs/change-notes.md 与 .en.md。
+description-file = "docs/overview.md"
+change-notes-file = "docs/change-notes.md"
+homepage = "https://github.com/antlordGit/openidea-plugins"
+license = "Apache-2.0"
 # 插件自己的图标（设置 › 插件、市场里显示）。
 icon = "icons/plugin.svg"
 authors = []
@@ -18,8 +24,8 @@ required = ["storage", "project.read"]
 optional = [
   # 终端页把全局搜索等 IDE 快捷键转给宿主执行（host::execute_command）。
   "ide.commands",
-  # 内置会话恢复识别的智能体；其他自定义命令可经已授权的 shell 或透明代理启动。
-  # shell 退路（同时用于读取智能体会话 id / 标题和剪贴板文件路径）。
+  # 透明代理和 shell 退路经这些 shell 启动（同时用于读取智能体会话 id / 标题
+  # 和剪贴板文件路径）；授权本机已有的任意一个即可，自定义命令无需单独声明。
   "process:zsh",
   "process:bash",
   "process:sh",
