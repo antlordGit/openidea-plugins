@@ -115,8 +115,8 @@ claude / codebuddy 另外还会从各自的 `custom-title.json` 轮询同步标�
 | 文件 | 作用 |
 | --- | --- |
 | `plugin.toml` | API 1.23、Web Tab、面板、配置对话框、命令和权限声明 |
-| `docs/overview.md` / `overview.en.md` | 设置与市场里的「概览」长文档（`description-file`，中英两份） |
-| `docs/change-notes.md` / `change-notes.en.md` | 设置与市场里的「新功能」发布说明（`change-notes-file`，中英两份） |
+| `docs/overview.md` | 设置与市场里的「概览」长文档（`description-file`，中文） |
+| `docs/change-notes.md` | 设置与市场里的「新功能」发布说明（`change-notes-file`，中文） |
 | `src/lib.rs` | 会话存储、Web Tab 生命周期、恢复、标题同步、快捷指令和面板消息处理 |
 | `web/terminal.html` | 主体区域终端页面：xterm.js、PTY 消息桥接、透明代理连接、shell 退路、可拖动的快捷指令浮层 |
 | `web/pty-broker.py` | 透明 PTY 代理：保留智能体进程并原样转发终端字节，页面重建后可重新连接 |

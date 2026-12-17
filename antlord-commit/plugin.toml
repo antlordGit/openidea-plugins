@@ -1,7 +1,12 @@
 id = "antlord.commit"
 name = "antlord-commit"
-version = "0.1.2"
+version = "0.1.3"
 description = "根据勾选的代码改动生成提交信息。"
+# 概览 / 新功能写成长文档（Markdown），只提供中文版，各语言界面统一显示这份内容。
+description-file = "docs/overview.md"
+change-notes-file = "docs/change-notes.md"
+homepage = "https://github.com/antlordGit/openidea-plugins"
+license = "Apache-2.0"
 categories = ["vcs", "ai"]
 # 插件列表与市场里显示的图标（包内 SVG，单色 currentColor）。
 icon = "icons/plugin.svg"
