@@ -105,6 +105,8 @@
   .meta .sep { color: var(--openidea-fg-faint, #7a8290); }
   .meta .state { flex: 0 0 auto; font-size: 11px; color: var(--openidea-fg-faint, #7a8290); }
   .meta .state.running { color: var(--openidea-success, #3fb950); }
+  .meta .state.done { color: var(--openidea-accent, #4c8dff); }
+  .meta .state.attention { color: var(--openidea-warning, #d29922); }
   /* 右侧操作列：上面是关闭会话按钮，下方同一列是勾选框 */
   .row .side {
     position: absolute; right: 6px; top: 6px;
@@ -343,10 +345,14 @@
 
   function row(session) {
     var running = !!session.running;
+    var taskDone = running && !!session.taskDone;
+    var needsAction = running && !!session.needsAction;
+    var stateLabel = !running ? '已停止' : (needsAction ? '需要操作' : (taskDone ? '已完成' : '运行中'));
+    var stateClass = !running ? 'state stopped' : (needsAction ? 'state attention' : (taskDone ? 'state done' : 'state running'));
     var picked = !!selected[session.id];
     var node = element('div', 'row' + (running ? ' running' : '') + (session.id === activeId ? ' active' : '')
       + (picked ? ' selected' : ''));
-    node.title = (running ? '运行中' : '已停止') + ' · 创建于 ' + fullTime(session.createdAt)
+    node.title = stateLabel + ' · 创建于 ' + fullTime(session.createdAt)
       + (running ? '\n点击定位到终端' : '\n点击恢复会话并重新打开终端');
     var pick = document.createElement('input');
     pick.type = 'checkbox';
@@ -418,7 +424,7 @@
       meta.appendChild(element('span', 'agent', session.agent));
     }
     meta.appendChild(element('span', 'sep', '·'));
-    meta.appendChild(element('span', running ? 'state running' : 'state stopped', running ? '运行中' : '已停止'));
+    meta.appendChild(element('span', stateClass, stateLabel));
     text.appendChild(meta);
     node.appendChild(text);
 
@@ -663,6 +669,27 @@
     HOST.onMessage(function (text) {
       var message;
       try { message = JSON.parse(text); } catch (error) { return; }
+      if (message && message.op === 'select-session' && typeof message.id === 'string') {
+        activeId = message.id;
+        var target = null;
+        for (var i = 0; i < state.sessions.length; i++) {
+          if (state.sessions[i].id === message.id) { target = state.sessions[i]; break; }
+        }
+        if (target) {
+          // 如果搜索框或折叠分组把目标藏起来了，先恢复可见。
+          if (!matches(target)) {
+            filter = '';
+            searchEl.value = '';
+          }
+          collapsed[dayKey(target.createdAt)] = false;
+        }
+        render();
+        var activeRow = listEl.querySelector('.row.active');
+        if (activeRow && typeof activeRow.scrollIntoView === 'function') {
+          activeRow.scrollIntoView({ block: 'nearest' });
+        }
+        return;
+      }
       if (message && message.op === 'select-all') {
         // 工具栏的「全选」：全部已选就取消，否则全选当前可见会话。
         var visible = visibleSessions();

@@ -39,6 +39,14 @@ LOG_LIMIT = 256 << 10
 LINGER = 1.5
 # 写不动一个客户端时的超时：超过就断开它，避免整条会话被卡住。
 SEND_TIMEOUT = 30.0
+# 宿主 Web PTY 的未确认输出上限是 256 KiB（ptyBridge 的 MAX_OUTPUT）。客户端在页面
+# 确认消费前只写这么多字节到宿主 PTY，重放再大也不会冲破宿主上限。
+INITIAL_CREDIT = 64 << 10
+MAX_CREDIT = 256 << 10
+# 从代理服务端读到、尚未写给宿主的输出上限；能完整接住一次 MAX_BUFFER 重放。
+MAX_QUEUE = MAX_BUFFER + (256 << 10)
+# 页面用 pty-input 发来的流控帧：NUL 0x01 <十进制字节数> ';'。普通输入里的 NUL
+# 会由页面转义成两个 NUL，客户端还原后再转发给智能体。
 
 
 def log(message):
@@ -325,6 +333,67 @@ def client(identifier, program, args, cols, rows):
     code = 0
     stdin_open = True
     received = bytearray()
+    pending_output = bytearray()
+    credit = INITIAL_CREDIT
+    input_state = 0  # 0 普通输入，1 刚读到 NUL，2 正在读流控帧
+    control_digits = bytearray()
+    socket_open = True
+    drain_deadline = None
+
+    def feed_input(data):
+        """还原被转义的 NUL，并吃掉页面发来的 credit 帧。"""
+        nonlocal credit, input_state
+        forwarded = bytearray()
+        for byte in data:
+            if input_state == 0:
+                if byte == 0:
+                    input_state = 1
+                else:
+                    forwarded.append(byte)
+            elif input_state == 1:
+                if byte == 0:
+                    forwarded.append(0)
+                    input_state = 0
+                elif byte == 1:
+                    control_digits.clear()
+                    input_state = 2
+                else:
+                    # 没有按约定转义：原样放行这个 NUL 和当前字节。
+                    forwarded.append(0)
+                    forwarded.append(byte)
+                    input_state = 0
+            else:
+                if byte == ord(";"):
+                    try:
+                        amount = int(bytes(control_digits or b"0"))
+                    except ValueError:
+                        amount = 0
+                    if amount > 0:
+                        credit = min(credit + amount, MAX_CREDIT)
+                    control_digits.clear()
+                    input_state = 0
+                elif 48 <= byte <= 57 and len(control_digits) < 10:
+                    control_digits.append(byte)
+                elif byte == 0:
+                    control_digits.clear()
+                    input_state = 1
+                # 其余非法字节忽略，等帧尾的 ';' 收尾。
+        return bytes(forwarded)
+
+    def flush_output():
+        nonlocal credit
+        while credit > 0 and pending_output:
+            take = min(credit, len(pending_output), 65536)
+            try:
+                written = os.write(1, bytes(pending_output[:take]))
+            except OSError as error:
+                log("client cannot write output: %s" % error)
+                break
+            if written <= 0:
+                break
+            del pending_output[:written]
+            credit -= written
+
     try:
         while True:
             if resize[0]:
@@ -335,9 +404,21 @@ def client(identifier, program, args, cols, rows):
                 except OSError as error:
                     # 服务端可能已经收工；先别退出，继续读它缓冲的最后一段输出。
                     log("client cannot send the size: %s" % error)
-            readers = [client_socket]
+            if not socket_open and not pending_output:
+                break
+            if drain_deadline is not None and time.time() > drain_deadline:
+                break
+            readers = []
+            if socket_open and len(pending_output) + len(received) < MAX_QUEUE:
+                readers.append(client_socket)
             if stdin_open:
                 readers.append(0)
+            if not readers:
+                # 队列满了（或连接已关）且 stdin 也关了，等不到新的 credit。
+                if not stdin_open:
+                    break
+                time.sleep(0.05)
+                continue
             try:
                 ready, _, _ = select.select(readers, [], [], 0.2)
             except OSError:
@@ -350,27 +431,34 @@ def client(identifier, program, args, cols, rows):
                 except OSError:
                     data = b""
                 if data:
-                    try:
-                        client_socket.sendall(packet(ord("I"), data))
-                    except OSError as error:
-                        log("client cannot send input: %s" % error)
-                        code = 7
-                        break
+                    forwarded = feed_input(data)
+                    if forwarded:
+                        try:
+                            client_socket.sendall(packet(ord("I"), forwarded))
+                        except OSError as error:
+                            log("client cannot send input: %s" % error)
+                            code = 7
+                            break
+                    flush_output()
                 else:
                     # 宿主销毁这个 PTY 时 stdin 会立刻 EOF；但会话本身可能被
                     # 重建后重新附着，所以只停止转发输入，输出照常转发。
                     stdin_open = False
                     log("client stdin closed, still relaying output")
-            if client_socket in ready:
+            if socket_open and client_socket in ready:
                 try:
                     data = client_socket.recv(65536)
                 except OSError:
                     data = b""
                 if not data:
-                    # 服务端结束或被新的客户端顶替：结束本客户端。
-                    log("client socket closed")
+                    # 服务端结束或被新的客户端顶替：先把已收到的输出按 credit 排空。
+                    log("client socket closed, pending %d bytes" % len(pending_output))
                     code = 3
-                    break
+                    socket_open = False
+                    if not pending_output:
+                        break
+                    drain_deadline = time.time() + SEND_TIMEOUT
+                    continue
                 received.extend(data)
                 while len(received) >= FRAME.size:
                     kind, size = FRAME.unpack(received[:FRAME.size])
@@ -379,10 +467,8 @@ def client(identifier, program, args, cols, rows):
                     frame = bytes(received[FRAME.size:FRAME.size + size])
                     del received[:FRAME.size + size]
                     if kind == ord("D") and frame:
-                        try:
-                            os.write(1, frame)
-                        except OSError:
-                            pass
+                        pending_output.extend(frame)
+                flush_output()
     finally:
         if saved[0] is not None:
             try:

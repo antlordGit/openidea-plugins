@@ -364,6 +364,20 @@
     var command = field('命令', agent.command, '例如 claude、codex、npx', true);
     var args = field('参数', agent.args, '例如 --dangerously-skip-permissions', true);
     var icon = field('图标', iconDisplay(agent.icon), 'SVG 路径或上传 PNG', true, true);
+    var notify = field(
+      '完成通知匹配',
+      agent.notify_pattern,
+      '正则，从状态行开头匹配，例如 Completed in|Worked for；留空默认两者都兼容',
+      true,
+      true
+    );
+    var action = field(
+      '需要操作匹配',
+      agent.action_pattern,
+      '正则，从状态行开头匹配，例如 Do you want to|Would you like to；留空默认覆盖常见授权确认',
+      true,
+      true
+    );
     icon.input._iconValue = agent.icon || '';
     icon.input._displayValue = icon.input.value;
     var pick = element('button', 'pick', '上传 PNG');
@@ -377,6 +391,8 @@
     var fields = element('div', 'fields');
     fields.appendChild(command.box);
     fields.appendChild(args.box);
+    fields.appendChild(notify.box);
+    fields.appendChild(action.box);
     fields.appendChild(icon.box);
     node.appendChild(fields);
 
@@ -410,7 +426,9 @@
         name: nameInput.value,
         command: command.input.value,
         args: args.input.value,
-        icon: icon.input._iconValue !== undefined ? icon.input._iconValue : icon.input.value
+        icon: icon.input._iconValue !== undefined ? icon.input._iconValue : icon.input.value,
+        notify_pattern: notify.input.value,
+        action_pattern: action.input.value
       };
       var cmd = (command.input.value || '').trim();
       var extra = (args.input.value || '').trim();
@@ -425,7 +443,7 @@
       updatePreview();
     }
 
-    [nameInput, command.input, args.input, icon.input].forEach(function (input) {
+    [nameInput, command.input, args.input, notify.input, icon.input].forEach(function (input) {
       input.addEventListener('input', function () {
         if (input === icon.input && input.value !== input._displayValue) {
           input._iconValue = input.value;
@@ -556,6 +574,40 @@
           message: '第 ' + (i + 1) + ' 个智能体的名称和命令都要填，空的卡片可以删掉。'
         };
       }
+      var pattern = (agent.notify_pattern || '').trim();
+      if (pattern) {
+        if (pattern.length > 200 || /[\r\n]/.test(pattern)) {
+          return {
+            tab: 'agents', index: i,
+            message: '第 ' + (i + 1) + ' 个智能体的完成通知匹配不能超过 200 个字符，也不能包含换行。'
+          };
+        }
+        try {
+          new RegExp('^(?:' + pattern + ')');
+        } catch (error) {
+          return {
+            tab: 'agents', index: i,
+            message: '第 ' + (i + 1) + ' 个智能体的完成通知匹配不是合法的正则表达式。'
+          };
+        }
+      }
+      var actionPattern = (agent.action_pattern || '').trim();
+      if (actionPattern) {
+        if (actionPattern.length > 200 || /[\r\n]/.test(actionPattern)) {
+          return {
+            tab: 'agents', index: i,
+            message: '第 ' + (i + 1) + ' 个智能体需要操作匹配不能超过 200 个字符，也不能包含换行。'
+          };
+        }
+        try {
+          new RegExp('^(?:' + actionPattern + ')');
+        } catch (error) {
+          return {
+            tab: 'agents', index: i,
+            message: '第 ' + (i + 1) + ' 个智能体的需要操作匹配不是合法的正则表达式。'
+          };
+        }
+      }
     }
     for (var j = 0; j < quick.length; j++) {
       var item = quick[j];
@@ -613,7 +665,7 @@
       focusLastCard(quickEl);
       return;
     }
-    agents.push({ id: '', name: '', command: '', args: '', icon: '' });
+    agents.push({ id: '', name: '', command: '', args: '', icon: '', notify_pattern: '', action_pattern: '' });
     render();
     setStatus('填好名称、命令后，可输入 SVG 路径或点击「上传 PNG」。', '');
     focusLastCard(agentsEl);
@@ -632,7 +684,9 @@
             name: agent.name || '',
             command: agent.command || '',
             args: agent.args || '',
-            icon: agent.icon || ''
+            icon: agent.icon || '',
+            notify_pattern: agent.notify_pattern || '',
+            action_pattern: agent.action_pattern || ''
           };
         }) : [];
         quick = Array.isArray(message.quick) ? message.quick.map(function (item) {

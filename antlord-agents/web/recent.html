@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>最近会话</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex;
+    flex-direction: column;
+    color: var(--openidea-fg, #cdd3dd);
+    background: var(--openidea-bg, #1e1f22);
+    font-family: var(--openidea-font-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+
+  .search {
+    position: relative;
+    flex: 0 0 auto;
+    padding: 12px 14px 8px;
+  }
+  .search svg {
+    position: absolute;
+    left: 23px;
+    top: 50%;
+    transform: translateY(-30%);
+    width: 14px;
+    height: 14px;
+    color: var(--openidea-fg-muted, #8b93a1);
+    pointer-events: none;
+  }
+  .search input {
+    width: 100%;
+    height: var(--openidea-h-field, 30px);
+    padding: 0 12px 0 30px;
+    margin: 0;
+    color: inherit;
+    font: inherit;
+    background: var(--openidea-bg-input, rgba(255, 255, 255, 0.05));
+    border: 1px solid var(--openidea-border, rgba(255, 255, 255, 0.13));
+    border-radius: var(--openidea-radius-control, 6px);
+    outline: none;
+  }
+  .search input:focus { border-color: var(--openidea-focus-ring, var(--openidea-accent, #4c8dff)); }
+  .search input::placeholder { color: var(--openidea-fg-faint, #7a8290); }
+
+  .sessions {
+    flex: 1 1 auto;
+    min-height: 0;
+    margin: 0;
+    padding: 2px 8px 8px;
+    list-style: none;
+    overflow-y: auto;
+  }
+  .session {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-width: 0;
+    padding: 8px 8px;
+    border-radius: var(--openidea-radius-control, 6px);
+    cursor: pointer;
+  }
+  .session.active { background: var(--openidea-bg-selected, rgba(76, 141, 255, 0.22)); }
+  .agent-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    width: 22px;
+    height: 22px;
+    overflow: hidden;
+  }
+  .agent-icon img { display: block; width: 100%; height: 100%; object-fit: contain; }
+  .agent-initial { font-size: 12px; font-weight: 600; color: var(--openidea-fg-muted, #8b93a1); }
+  .copy { flex: 1 1 auto; min-width: 0; }
+  .title {
+    display: block;
+    overflow: hidden;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--openidea-fg, #cdd3dd);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .session.running .title { color: var(--openidea-fg-strong, var(--openidea-fg, #e6eaf2)); }
+  .short { margin-left: 5px; font-size: 11px; font-weight: 500; color: var(--openidea-fg-faint, #7a8290); }
+  .meta {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-top: 2px;
+    overflow: hidden;
+    font-size: 11px;
+    color: var(--openidea-fg-muted, #8b93a1);
+    white-space: nowrap;
+  }
+  .meta .agent { overflow: hidden; text-overflow: ellipsis; }
+  .meta .sep { color: var(--openidea-fg-faint, #7a8290); }
+  .meta .state { flex: 0 0 auto; color: var(--openidea-fg-faint, #7a8290); }
+  .meta .state.running { color: var(--openidea-success, #3fb950); }
+  .meta .state.done { color: var(--openidea-accent, #4c8dff); }
+  .meta .state.attention { color: var(--openidea-warning, #d29922); }
+  .time {
+    flex: 0 0 auto;
+    align-self: flex-start;
+    margin-top: 2px;
+    font-size: 11px;
+    color: var(--openidea-fg-faint, #7a8290);
+    white-space: nowrap;
+  }
+  .empty {
+    padding: 34px 16px;
+    text-align: center;
+    color: var(--openidea-fg-muted, #8b93a1);
+    font-size: 13px;
+  }
+
+  .footer {
+    flex: 0 0 auto;
+    padding: 7px 14px 9px;
+    border-top: 1px solid var(--openidea-border, rgba(255, 255, 255, 0.08));
+    color: var(--openidea-fg-faint, #7a8290);
+    font-size: 11px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .sessions::-webkit-scrollbar { width: 10px; }
+  .sessions::-webkit-scrollbar-thumb { background: var(--openidea-border, rgba(255, 255, 255, 0.14)); border-radius: 5px; }
+</style>
+</head>
+<body>
+<div class="search">
+  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+    <circle cx="7" cy="7" r="4.4"></circle>
+    <path d="M10.4 10.4L14 14"></path>
+  </svg>
+  <input id="search" type="text" placeholder="搜索最近会话" spellcheck="false" autocomplete="off" autofocus aria-label="搜索最近会话">
+</div>
+<ul class="sessions" id="sessions" role="listbox" aria-label="最近会话"></ul>
+<div class="footer" id="hint"></div>
+<script>
+(function () {
+  var HOST = window.openidea || {};
+  var sessions = [];
+  var query = "";
+  var index = 0;
+  var listEl = document.getElementById("sessions");
+  var searchEl = document.getElementById("search");
+  var hintEl = document.getElementById("hint");
+
+  function post(message) {
+    try {
+      if (typeof HOST.postMessage === "function") HOST.postMessage(JSON.stringify(message));
+    } catch (error) { /* the frame is gone */ }
+  }
+
+  function closeDialog() {
+    if (HOST.dialog && typeof HOST.dialog.close === "function") HOST.dialog.close();
+  }
+
+  function element(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+  }
+
+  function pad(n) { return (n < 10 ? "0" : "") + n; }
+
+  // 与侧边栏一致的相对时间：刚刚 / N 分钟前 / 今天 HH:mm / 昨天 HH:mm / 日期。
+  function formatTime(ms) {
+    if (!ms) return "";
+    var then = new Date(ms);
+    var now = new Date();
+    var diff = now.getTime() - then.getTime();
+    if (diff >= 0 && diff < 60000) return "刚刚";
+    if (diff >= 0 && diff < 3600000) return Math.floor(diff / 60000) + " 分钟前";
+    var hm = pad(then.getHours()) + ":" + pad(then.getMinutes());
+    if (then.toDateString() === now.toDateString()) return hm;
+    var yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    if (then.toDateString() === yesterday.toDateString()) return "昨天 " + hm;
+    if (then.getFullYear() === now.getFullYear()) {
+      return pad(then.getMonth() + 1) + "-" + pad(then.getDate()) + " " + hm;
+    }
+    return then.getFullYear() + "-" + pad(then.getMonth() + 1) + "-" + pad(then.getDate());
+  }
+
+  // 与选择对话框相同的图标校验：上传的 PNG data URI，或包内相对 SVG 路径。
+  function iconUrl(value) {
+    var path = String(value || "").trim();
+    if (/^data:image\/png;base64,[A-Za-z0-9+/]+=*$/.test(path)) return path;
+    if (!path || path.charAt(0) === "/" || path.indexOf("\\") >= 0 || path.indexOf(":") >= 0 || !/\.svg$/i.test(path)) return "";
+    var parts = path.split("/");
+    if (parts.some(function (part) { return !part || part === "." || part === ".."; })) return "";
+    return "../" + parts.map(function (part) { return encodeURIComponent(part); }).join("/");
+  }
+
+  function initial(name) {
+    var text = String(name || "").trim();
+    return text ? text.charAt(0).toUpperCase() : "?";
+  }
+
+  function sessionIcon(session) {
+    var slot = element("span", "agent-icon");
+    slot.setAttribute("aria-hidden", "true");
+    var src = iconUrl(session.icon);
+    if (!src) {
+      slot.appendChild(element("span", "agent-initial", initial(session.agent || session.title)));
+      return slot;
+    }
+    var img = element("img", "");
+    img.alt = "";
+    var failed = false;
+    img.addEventListener("error", function () {
+      if (failed) return;
+      failed = true;
+      slot.textContent = "";
+      slot.appendChild(element("span", "agent-initial", initial(session.agent || session.title)));
+    });
+    img.src = src;
+    slot.appendChild(img);
+    return slot;
+  }
+
+  function matches(session) {
+    if (!query) return true;
+    var text = [session.title || "", session.agent || "", "#" + (session.short || ""), session.id || ""]
+      .join(" ")
+      .toLowerCase();
+    return text.indexOf(query) >= 0;
+  }
+
+  function visible() {
+    return sessions.filter(matches);
+  }
+
+  function updateActive() {
+    var items = listEl.children;
+    for (var i = 0; i < items.length; i += 1) {
+      items[i].classList.toggle("active", i === index);
+      items[i].setAttribute("aria-selected", i === index ? "true" : "false");
+    }
+  }
+
+  function choose(session) {
+    if (!session) return;
+    post({ op: "select", id: session.id });
+    closeDialog();
+  }
+
+  function render() {
+    listEl.textContent = "";
+    var items = visible();
+    if (!items.length) {
+      var message = query
+        ? "没有匹配的会话"
+        : (sessions.length ? "还没有可见的会话" : "还没有会话。先在侧边栏点 ＋ 新建一个。");
+      listEl.appendChild(element("li", "empty", message));
+      hintEl.textContent = query ? "没有匹配「" + query + "」的会话" : "Esc 关闭";
+      return;
+    }
+    if (index >= items.length) index = items.length - 1;
+    if (index < 0) index = 0;
+    items.forEach(function (session, i) {
+      var running = !!session.running;
+      var taskDone = running && !!session.taskDone;
+      var needsAction = running && !!session.needsAction;
+      var stateLabel = !running ? "已停止" : (needsAction ? "需要操作" : (taskDone ? "已完成" : "运行中"));
+      var stateClass = !running ? "state" : (needsAction ? "state attention" : (taskDone ? "state done" : "state running"));
+      var li = element("li", "session" + (running ? " running" : ""));
+      li.setAttribute("role", "option");
+      li.setAttribute("aria-selected", i === index ? "true" : "false");
+      li.title = stateLabel + " · 最近使用 " + formatTime(session.usedAt);
+      li.appendChild(sessionIcon(session));
+
+      var copy = element("div", "copy");
+      var title = element("span", "title");
+      title.appendChild(document.createTextNode(session.title || "新会话"));
+      if (session.short) title.appendChild(element("span", "short", "#" + session.short));
+      copy.appendChild(title);
+
+      var meta = element("div", "meta");
+      if (session.agent) {
+        meta.appendChild(element("span", "agent", session.agent));
+        meta.appendChild(element("span", "sep", "·"));
+      }
+      meta.appendChild(element("span", stateClass, stateLabel));
+      copy.appendChild(meta);
+      li.appendChild(copy);
+      li.appendChild(element("span", "time", formatTime(session.usedAt)));
+
+      li.addEventListener("mouseenter", function () {
+        index = i;
+        updateActive();
+      });
+      li.addEventListener("click", function () { choose(session); });
+      listEl.appendChild(li);
+    });
+    updateActive();
+    var active = listEl.children[index];
+    if (active && typeof active.scrollIntoView === "function") active.scrollIntoView({ block: "nearest" });
+    hintEl.textContent = "共 " + items.length + " 个会话 · ↑↓ 选择 · ↵ 打开 · Esc 关闭";
+  }
+
+  searchEl.addEventListener("input", function () {
+    query = searchEl.value.trim().toLowerCase();
+    index = 0;
+    render();
+  });
+
+  document.addEventListener("keydown", function (event) {
+    if (event.isComposing) return;
+    var items = visible();
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeDialog();
+      return;
+    }
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      if (items.length) index = (index + 1) % items.length;
+      updateActive();
+      var next = listEl.children[index];
+      if (next && typeof next.scrollIntoView === "function") next.scrollIntoView({ block: "nearest" });
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      if (items.length) index = (index - 1 + items.length) % items.length;
+      updateActive();
+      var prev = listEl.children[index];
+      if (prev && typeof prev.scrollIntoView === "function") prev.scrollIntoView({ block: "nearest" });
+      return;
+    }
+    if (event.key === "Enter") {
+      event.preventDefault();
+      choose(items[index]);
+    }
+  });
+
+  if (typeof HOST.onMessage === "function") {
+    HOST.onMessage(function (text) {
+      var message;
+      try { message = JSON.parse(text); } catch (error) { return; }
+      if (message && message.op === "state") {
+        sessions = Array.isArray(message.sessions) ? message.sessions : [];
+        index = 0;
+        render();
+      }
+    });
+  }
+
+  render();
+  post({ op: "load" });
+})();
+</script>
+</body>
+</html>

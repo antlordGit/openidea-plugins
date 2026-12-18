@@ -31,21 +31,31 @@
   .xterm { height: 100%; padding: 8px 10px 16px; }
   .xterm-viewport { overflow-y: auto !important; }
   /* 我发送的指令（TUI 用户消息）：黑底上的深色浮起块，亮色文字、圆角收边，
-     左侧一道 CodeBuddy 品牌绿细条，和终端里其它内容拉开层次。 */
+     左侧一道 CodeBuddy 品牌绿细条，和终端里其它内容拉开层次。
+     多行时由 JS 把连续的消息行标成一条（.ua-msg-first/.ua-msg-last）：
+     绿条逐行连接成整条竖线，圆角只出现在整条消息左上/左下和右上/右下，
+     中间行保持方角，使多行看起来是一张卡片而不是几块各自圆角的碎片。 */
   #terminal .xterm-rows > div > span:is([style*="background-color:#d9d9d9"], [style*="background-color: rgb(217, 217, 217)"], [style*="background-color:#303030"], [style*="background-color: rgb(48, 48, 48)"]) {
     background-color: #262a31 !important;
     color: #f2f4f7 !important;
     font-weight: 500;
   }
-  #terminal .xterm-rows > div > span:is([style*="background-color:#d9d9d9"], [style*="background-color: rgb(217, 217, 217)"], [style*="background-color:#303030"], [style*="background-color: rgb(48, 48, 48)"]):first-child {
-    border-radius: 6px 0 0 6px;
+  /* 绿条：每一行最左的消息片段都带，逐行连起来就是卡片左侧的一整条竖线 */
+  #terminal .xterm-rows > div.ua-msg-line > span.ua-msg-l {
     box-shadow: inset 2px 0 0 0 #28b894;
   }
-  #terminal .xterm-rows > div > span:is([style*="background-color:#d9d9d9"], [style*="background-color: rgb(217, 217, 217)"], [style*="background-color:#303030"], [style*="background-color: rgb(48, 48, 48)"]):last-child {
-    border-radius: 0 6px 6px 0;
+  /* 圆角只属于整条消息：首行上圆角、尾行下圆角，中间行保持方角 */
+  #terminal .xterm-rows > div.ua-msg-line.ua-msg-first > span.ua-msg-l {
+    border-top-left-radius: 7px;
   }
-  #terminal .xterm-rows > div > span:is([style*="background-color:#d9d9d9"], [style*="background-color: rgb(217, 217, 217)"], [style*="background-color:#303030"], [style*="background-color: rgb(48, 48, 48)"]):first-child:last-child {
-    border-radius: 6px;
+  #terminal .xterm-rows > div.ua-msg-line.ua-msg-first > span.ua-msg-r {
+    border-top-right-radius: 7px;
+  }
+  #terminal .xterm-rows > div.ua-msg-line.ua-msg-last > span.ua-msg-l {
+    border-bottom-left-radius: 7px;
+  }
+  #terminal .xterm-rows > div.ua-msg-line.ua-msg-last > span.ua-msg-r {
+    border-bottom-right-radius: 7px;
   }
 
   /* 快捷指令浮层：深色玻璃拟态。
@@ -387,6 +397,8 @@
 <script>
 (() => {
   const state = { params: null, terminal: null, fit: null, sid: "main", shellIndex: -1, fallback: false, ended: false, ptyStarted: false, launchStarted: false, title: "", brokerId: "", brokerScript: "", launchPhase: "", launchProgram: "", launchArgs: [], launchRoute: "direct", shellScript: "", brokerRetries: 0 };
+  // 最近一次收到终端输出的时间：快捷指令要等 TUI 对输入的重绘稳定后再送回车。
+  let lastPtyDataAt = 0;
   const IS_WINDOWS = /Win/i.test((navigator && (navigator.platform || navigator.userAgent)) || "");
   const quickEl = document.getElementById("quick");
   const tipEl = document.getElementById("tip");
@@ -414,6 +426,21 @@
   const withCapabilityHint = (text) => {
     if (!/capability not granted/i.test(text)) return text;
     return text + "（请在 设置 › 插件 › antlord-agents 的权限里授权 zsh 或 bash 后重试）";
+  };
+  const textEncoder = new TextEncoder();
+  // 透明代理客户端按页面回传的 credit 节奏把输出写给宿主 PTY。宿主 ptyBridge 只允许
+  // 256 KiB 未确认输出，重连时一次性重放 1 MiB 缓冲会被它判成超限并杀掉会话；
+  // 页面消费完每段数据后回传等量字节（NUL 0x01 <字节数> ;）让客户端继续写。
+  const grantBrokerCredit = (data) => {
+    if (state.launchRoute !== "broker" || state.launchPhase !== "running") return;
+    const bytes = textEncoder.encode(data).length;
+    if (!bytes) return;
+    post({ op: "pty-input", sessionId: state.sid, data: "\u0000\u0001" + String(bytes) + ";" });
+  };
+  // 代理客户端会解析 NUL 流控帧，普通输入里的 NUL 必须转义成两个 NUL 才能原样送达。
+  const encodeBrokerInput = (data) => {
+    if (state.launchRoute !== "broker" || data.indexOf("\u0000") < 0) return data;
+    return data.replaceAll("\u0000", "\u0000\u0000");
   };
   // 标题只用于标签页标题；改名在侧边栏双击会话标题完成。
   const setTitle = (text) => {
@@ -521,6 +548,138 @@
     state.ended = true;
     post({ op: "session-exit", exitCode: code });
   };
+  // ===== 任务完成通知 =====
+  // 智能体在任务结束时会在终端底部输出完成状态行：
+  //   mcode:  "└ Completed in 4s · ⚡ 182 tok/s"
+  //   codex:  "Worked for 11s • 15:35"
+  // 匹配规则可以在「配置智能体」里按智能体自定义（正则，从状态行开头匹配）；
+  // 留空时同时兼容 Completed in 和 Worked for。
+  const DEFAULT_COMPLETION_PATTERN = "Completed in|Worked for";
+  const buildCompletionPattern = (source) => {
+    const text = String(source || "").trim() || DEFAULT_COMPLETION_PATTERN;
+    try {
+      return new RegExp("^(?:" + text + ")", "i");
+    } catch (_) {
+      return new RegExp("^(?:" + DEFAULT_COMPLETION_PATTERN + ")", "i");
+    }
+  };
+  let completionLinePattern = buildCompletionPattern("");
+  const setCompletionPattern = (source) => {
+    completionLinePattern = buildCompletionPattern(source);
+  };
+  // 需要用户操作/授权的提示：智能体停下来等确认或输入时也要提醒。
+  // 覆盖常见 CLI 的授权确认、继续提示和中文确认提示；可在「配置智能体」里按智能体自定义。
+  const DEFAULT_ACTION_PATTERN =
+    "Do you want to|Would you like to|Allow (?:once|this|the|command|tool|edit)|" +
+    "Yes, proceed|Press (?:Enter|enter) to (?:confirm|continue)|" +
+    "Waiting for (?:your )?(?:input|approval|confirmation)|" +
+    "requires? (?:your )?(?:approval|confirmation|input)|" +
+    "需要(?:你的)?(?:确认|授权|批准|操作|输入)|是否(?:允许|继续|执行)";
+  const buildActionPattern = (source) => {
+    const text = String(source || "").trim() || DEFAULT_ACTION_PATTERN;
+    try {
+      return new RegExp("^(?:" + text + ")", "i");
+    } catch (_) {
+      return new RegExp("^(?:" + DEFAULT_ACTION_PATTERN + ")", "i");
+    }
+  };
+  let actionLinePattern = buildActionPattern("");
+  const setActionPattern = (source) => {
+    actionLinePattern = buildActionPattern(source);
+  };
+  // TUI 重绘时一行结束不一定是换行，也可能跟着光标定位/擦除整行的 CSI 序列。
+  const COMPLETION_LINE_BREAK_CSI = "ABCDEFGHJKSTfdsu";
+  const COMPLETION_CONTEXT_LIMIT = 160;
+  const COMPLETION_LINE_LIMIT = 2000;
+  const completionScan = { escape: "", csi: "", line: "", overflow: false, context: "" };
+  const finishCompletionLine = () => {
+    const line = completionScan.line;
+    const overflow = completionScan.overflow;
+    completionScan.line = "";
+    completionScan.overflow = false;
+    if (!overflow) {
+      const summary = line
+        .trim()
+        .replace(/^[└├│╰•·]+\s*/, "")
+        .replace(/\s+/g, " ")
+        .slice(0, 120);
+      if (summary && completionLinePattern.test(summary)) {
+        // 完整状态行作为完成标识；重放同一段输出时文本完全一致，插件按它去重。
+        post({ op: "task-done", summary, context: completionScan.context });
+      } else if (summary && actionLinePattern.test(summary)) {
+        // 智能体在等待用户确认/输入：提醒用户回来操作。
+        post({ op: "needs-action", summary, context: completionScan.context });
+      }
+    }
+    completionScan.context = (completionScan.context + "\n").slice(-COMPLETION_CONTEXT_LIMIT);
+  };
+  // 从终端输出流里剥离 ANSI 转义序列并按行检查完成标识；转义序列或整行可能被拆到多个 chunk 里。
+  const feedCompletionText = (data) => {
+    for (let index = 0; index < data.length; index += 1) {
+      const ch = data[index];
+      const code = data.charCodeAt(index);
+      if (completionScan.escape) {
+        if (completionScan.escape === "esc") {
+          if (ch === "[") { completionScan.escape = "csi"; completionScan.csi = "["; continue; }
+          if (ch === "]") { completionScan.escape = "osc"; continue; }
+          if (ch === "P" || ch === "_" || ch === "^" || ch === "X") { completionScan.escape = "string"; continue; }
+          completionScan.escape = "";
+          continue;
+        }
+        if (completionScan.escape === "csi") {
+          completionScan.csi += ch;
+          if (code >= 0x40 && code <= 0x7e) {
+            // 擦除整行（如重绘状态栏）时把当前行清空，避免旧文字和新状态拼在一起。
+            if (ch === "K") { completionScan.line = ""; completionScan.overflow = false; }
+            else if (COMPLETION_LINE_BREAK_CSI.includes(ch)) finishCompletionLine();
+            completionScan.escape = "";
+            completionScan.csi = "";
+          }
+          continue;
+        }
+        if (completionScan.escape === "osc") {
+          if (code === 0x07) completionScan.escape = "";
+          else if (ch === "\u001b") completionScan.escape = "oscEsc";
+          continue;
+        }
+        if (completionScan.escape === "oscEsc") {
+          completionScan.escape = ch === "\\" ? "" : "osc";
+          continue;
+        }
+        if (completionScan.escape === "string") {
+          if (ch === "\u001b") completionScan.escape = "stringEsc";
+          continue;
+        }
+        if (completionScan.escape === "stringEsc") {
+          completionScan.escape = ch === "\\" ? "" : "string";
+          continue;
+        }
+        continue;
+      }
+      if (ch === "\u001b") {
+        completionScan.escape = "esc";
+        completionScan.csi = "";
+        continue;
+      }
+      if (ch === "\r" || ch === "\n") {
+        finishCompletionLine();
+        continue;
+      }
+      if (code === 0x08 || code === 0x7f) {
+        completionScan.line = completionScan.line.slice(0, -1);
+        continue;
+      }
+      if (code < 0x20) continue;
+      if (!completionScan.overflow) {
+        completionScan.line += ch;
+        if (completionScan.line.length > COMPLETION_LINE_LIMIT) {
+          completionScan.line = "";
+          completionScan.overflow = true;
+        }
+      }
+      completionScan.context = (completionScan.context + ch).slice(-COMPLETION_CONTEXT_LIMIT);
+    }
+  };
   // 页面可能因为标签跨窗口迁移而触发 pagehide；它不等于用户关闭了会话。
   // 真正的关闭由 PTY 退出或宿主的 tab-closed 事件负责，不能在这里发送 session-exit。
   const handleHostMessage = (raw) => {
@@ -545,6 +704,8 @@
       if (!state.launchStarted && state.params && typeof message.program === "string" && message.program.trim()) {
         if (typeof message.broker_id === "string") state.brokerId = message.broker_id;
         if (typeof message.broker_script === "string") state.brokerScript = message.broker_script;
+        if (typeof message.notify_pattern === "string") setCompletionPattern(message.notify_pattern);
+        if (typeof message.action_pattern === "string") setActionPattern(message.action_pattern);
         const args = Array.isArray(message.args) ? message.args.filter((item) => typeof item === "string") : [];
         state.params.program = message.program;
         state.params.args = args;
@@ -574,6 +735,14 @@
     }
     if (message && message.op === "quick-commands") {
       renderQuick(message.commands);
+      return;
+    }
+    if (message && message.op === "completion-pattern") {
+      setCompletionPattern(typeof message.pattern === "string" ? message.pattern : "");
+      return;
+    }
+    if (message && message.op === "action-pattern") {
+      setActionPattern(typeof message.pattern === "string" ? message.pattern : "");
       return;
     }
     if (message && message.op === "image-path" && typeof message.path === "string") {
@@ -636,8 +805,14 @@
       if (state.launchPhase === "broker" || state.launchPhase === "direct" || state.launchPhase === "shell") {
         state.launchPhase = "running";
       }
-      state.terminal.write(message.data || "");
+      const data = message.data || "";
+      if (data) {
+        lastPtyDataAt = Date.now();
+        feedCompletionText(data);
+      }
+      state.terminal.write(data);
       if (Number.isSafeInteger(message.sequence)) post({ op: "pty-ack", sessionId: state.sid, sequence: message.sequence });
+      grantBrokerCredit(data);
     } else if (message.op === "pty-exit" && message.sessionId === state.sid) {
       if (state.launchPhase === "broker" && !state.ptyStarted) {
         // 代理在产出任何数据前就结束：可能是宿主刚重建页面断开了旧连接，先重试一次。
@@ -694,6 +869,41 @@
     state.terminal.focus();
     updateInputCaret();
   };
+  // 终端获得焦点/重新可见时告诉插件这个会话刚被使用过，供「最近会话」对话框排序。
+  // 一秒内只上报一次，避免窗口焦点来回切换时反复写插件存储。
+  let lastUsedPostAt = 0;
+  const noteSessionUsed = () => {
+    const now = Date.now();
+    if (now - lastUsedPostAt < 1000) return;
+    lastUsedPostAt = now;
+    post({ op: "session-used" });
+  };
+
+  // frame-bridge 在 WebKit 中发现页面没有焦点时，会先把第一个普通按键拿去
+  // 聚焦页面里的 [autofocus] 元素，但不会重新派发这个按键。终端如果只依赖
+  // autofocus，就会丢掉用户输入的第一个字符，符号（如 @、#、$、/）最容易被发现。
+  // 不再设置 autofocus；首个可打印字符直接送入 PTY，之后再把焦点交给 xterm。
+  const isPlainPrintableKey = (event) => {
+    if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.repeat) return false;
+    return typeof event.key === "string" && Array.from(event.key).length === 1 && event.key !== "\u001b";
+  };
+  const isPageBodyFocused = () => {
+    const active = document.activeElement;
+    return !active || active === document.body || active === document.documentElement;
+  };
+  window.addEventListener("pointerdown", (event) => {
+    const target = event.target;
+    const terminalEl = document.getElementById("terminal");
+    if (terminalEl && target && terminalEl.contains(target)) focusTerminal();
+  }, true);
+  window.addEventListener("keydown", (event) => {
+    if (!isPageBodyFocused() || !isPlainPrintableKey(event) || state.ended) return;
+    // 只有首个普通字符走这里；Enter、方向键和控制组合仍交给 xterm/TUI。
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    sendInput(event.key);
+    focusTerminal();
+  }, true);
   // 点一下快捷指令：先清掉输入框里已有的文字，再输入命令，最后单独补一次回车立即执行。
   const runQuick = (command) => {
     const content = String((command && command.content) || "").trim();
@@ -704,11 +914,21 @@
     }
     sendInput(CLEAR_KEYS);
     sendInput(content);
-    // 和改名一致：命令文字和回车必须分两次发，否则 CLI 会把整段当成粘贴，
-    // \r 被插入成换行，命令不会提交执行。
-    window.setTimeout(() => {
-      if (!state.ended) sendInput("\r");
-    }, 50);
+    // 命令文字和回车必须分开送达，否则 CLI 会把整段当成粘贴，\r 被插入成换行。
+    // 这里不固定等 50ms：等 TUI 处理完输入并停止重绘（最近 100ms 没有新输出）后
+    // 再单独送回车，避免它忙着重绘时把回车和文字读进同一批；最多等 800ms 兜底。
+    const started = Date.now();
+    const deadline = started + 800;
+    const sendEnter = () => {
+      if (state.ended) return;
+      const now = Date.now();
+      if (now >= deadline || (now - started >= 120 && now - lastPtyDataAt >= 100)) {
+        sendInput("\r");
+        return;
+      }
+      window.setTimeout(sendEnter, 20);
+    };
+    window.setTimeout(sendEnter, 20);
     state.terminal && state.terminal.focus();
   };
 
@@ -727,7 +947,7 @@
   // 发往 PTY 的用户输入统一出口：发出去的同时喂给历史解析器。
   const sendInput = (data) => {
     if (state.ended) return;
-    post({ op: "pty-input", sessionId: state.sid, data });
+    post({ op: "pty-input", sessionId: state.sid, data: encodeBrokerInput(data) });
     recordInput(data);
   };
 
@@ -1301,6 +1521,47 @@
     inputCaretEl.style.height = Math.max(8, cellH * 0.8) + "px";
     inputCaretEl.hidden = false;
   };
+  // 把多行用户消息标成一张卡片：xterm 每一物理行都是独立的 .xterm-rows > div，
+  // 光靠 CSS 的 :first-child/:last-child 只能识别单行内的首尾，多行会变成几块碎片。
+  // 这里在每次渲染后扫描行：含 TUI 用户消息背景色的行标 .ua-msg-line，
+  // 行内最左/最右的消息 span 标 .ua-msg-l/.ua-msg-r，连续消息块的首行/末行标
+  // .ua-msg-first/.ua-msg-last，供上面的 CSS 画绿条和首尾圆角。
+  // 只写 class，不改 xterm 输出，也不收集任何输入内容。
+  const USER_MSG_BG = /background-color:\s*(?:#d9d9d9|rgb\(217,\s*217,\s*217\)|#303030|rgb\(48,\s*48,\s*48\))/i;
+  const decorateUserMessages = () => {
+    const rowsEl = state.terminal && state.terminal.element && state.terminal.element.querySelector(".xterm-rows");
+    if (!rowsEl) return;
+    const lines = Array.prototype.slice.call(rowsEl.children);
+    const isMsgLine = lines.map((line) => {
+      line.classList.remove("ua-msg-line", "ua-msg-first", "ua-msg-last");
+      const spans = Array.prototype.slice.call(line.children);
+      // xterm 会复用 span 节点，先把上一轮的标记清掉
+      spans.forEach((span) => span.classList.remove("ua-msg-l", "ua-msg-r"));
+      let first = null;
+      let last = null;
+      spans.forEach((span) => {
+        if (span.tagName !== "SPAN") return;
+        if (!USER_MSG_BG.test(span.getAttribute("style") || "")) return;
+        if (!first) first = span;
+        last = span;
+      });
+      if (!first) return false;
+      line.classList.add("ua-msg-line");
+      first.classList.add("ua-msg-l");
+      if (last) last.classList.add("ua-msg-r");
+      return true;
+    });
+    // 连续为 true 的行属于同一条消息：只给这块的首尾行加标记。
+    let index = 0;
+    while (index < isMsgLine.length) {
+      if (!isMsgLine[index]) { index += 1; continue; }
+      let end = index;
+      while (end + 1 < isMsgLine.length && isMsgLine[end + 1]) end += 1;
+      if (lines[index]) lines[index].classList.add("ua-msg-first");
+      if (lines[end]) lines[end].classList.add("ua-msg-last");
+      index = end + 1;
+    }
+  };
   scrollBottomEl.addEventListener("click", () => {
     if (!state.terminal) return;
     state.terminal.scrollToBottom();
@@ -1350,6 +1611,15 @@
       : event.ctrlKey && !event.metaKey;
     if (!modified) return;
     const key = event.key && event.key.length === 1 ? event.key.toLowerCase() : event.key;
+    // macOS ⌘E：打开插件的「最近会话」。IDE 的 Recent Files 只列文件，
+    // 不会列出智能体 Web Tab，所以在终端里用同一个按键直接切会话。
+    // Ctrl+E 在命令行里是「移到行尾」，macOS 以外不拦截。
+    if (isMacPlatform && !event.shiftKey && key === "e") {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      post({ op: "recent-sessions" });
+      return;
+    }
     const shortcut = ideShortcuts.find((item) =>
       item.key === key && !!item.shift === !!event.shiftKey && (!item.macOnly || isMacPlatform));
     if (!shortcut) return;
@@ -1506,13 +1776,14 @@
       const visible = !!(snapshot && snapshot.visible);
       const shown = tabVisible === false && visible;
       tabVisible = visible;
-      if (shown) { focusTerminal(); scheduleScrollBottomCheck(); updateInputCaret(); }
+      if (shown) { noteSessionUsed(); focusTerminal(); scheduleScrollBottomCheck(); updateInputCaret(); }
     });
   }
   window.addEventListener("resize", fitAndResize);
   // 切回这个终端标签时重新拉一次快捷指令，配置改过后不用重开会话；同时把焦点交还终端。
   window.addEventListener("focus", () => {
     if (state.ended) return;
+    noteSessionUsed();
     post({ op: "quick-load" });
     focusTerminal();
     scheduleScrollBottomCheck();
@@ -1523,6 +1794,7 @@
   // 从别的标签切回来（页面重新可见）时同样聚焦终端。
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {
+      noteSessionUsed();
       focusTerminal();
       scheduleScrollBottomCheck();
       updateInputCaret();
@@ -1552,12 +1824,12 @@
     state.terminal.open(document.getElementById("terminal"));
     state.fit.fit();
     state.terminal.onData((data) => sendInput(data));
-    state.terminal.onScroll(() => { updateScrollBottom(); updateInputCaret(); });
+    state.terminal.onScroll(() => { decorateUserMessages(); updateScrollBottom(); updateInputCaret(); });
     if (typeof state.terminal.onWriteParsed === "function") {
       state.terminal.onWriteParsed(() => { updateScrollBottom(); updateInputCaret(); });
     }
     if (typeof state.terminal.onRender === "function") {
-      state.terminal.onRender(() => { updateScrollBottom(); updateInputCaret(); });
+      state.terminal.onRender(() => { decorateUserMessages(); updateScrollBottom(); updateInputCaret(); });
     }
     if (typeof state.terminal.onCursorMove === "function") state.terminal.onCursorMove(updateInputCaret);
     if (typeof state.terminal.onResize === "function") {
@@ -1567,11 +1839,10 @@
     if (typeof state.terminal.onBlur === "function") state.terminal.onBlur(updateInputCaret);
     const viewport = state.terminal.element && state.terminal.element.querySelector(".xterm-viewport");
     if (viewport) viewport.addEventListener("scroll", updateScrollBottom, { passive: true });
-    // 宿主注入的 frame-bridge 在首次按键时会把焦点交给 [autofocus] 元素：
-    // 标在 xterm 的输入框上，WebKit 忽略未交互前的 focus() 时也能靠它兜底。
+    // xterm 自己的输入框负责后续键盘事件；不要设置 autofocus，避免宿主
+    // frame-bridge 把首个普通按键拿去聚焦后直接丢失。
     const helper = document.querySelector(".xterm-helper-textarea");
     if (helper) {
-      helper.setAttribute("autofocus", "");
       helper.addEventListener("focus", updateInputCaret);
       helper.addEventListener("blur", updateInputCaret);
     }
@@ -1580,9 +1851,12 @@
     const tab = await window.openidea.tab.get();
     tabVisible = !!(tab && tab.visible);
     state.params = JSON.parse(tab && tab.params ? tab.params : "{}");
+    setCompletionPattern(state.params.notify_pattern);
+    setActionPattern(state.params.action_pattern);
     setTitle(tab && tab.title ? tab.title : (state.params.title || "新会话"));
     quickPosition = state.params.quick_position || null;
     renderQuick(Array.isArray(state.params.quick) ? state.params.quick : []);
+    noteSessionUsed();
     // 页面参数可能比插件里的配置旧，再向宿主拉一次最新的快捷指令。
     post({ op: "quick-load" });
     // 恢复这个会话之前发过的命令历史。

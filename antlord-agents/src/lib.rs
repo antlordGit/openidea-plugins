@@ -12,7 +12,7 @@ use openidea_plugin::host;
 use openidea_plugin::views::{
     Body, Button, TabPlacement, View, ViewEvent, Viewport, Views, WebTab, WebTabPatch,
 };
-use openidea_plugin::{Error, Event, Invocation, NotificationLevel, Plugin, register_plugin};
+use openidea_plugin::{Error, Event, Invocation, NotificationAction, NotificationLevel, Plugin, register_plugin};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -21,6 +21,8 @@ const VIEW: &str = "agent-sessions";
 const DIALOG: &str = "agents-settings";
 /// 带图标的智能体选择对话框。
 const PICKER: &str = "agents-picker";
+/// 最近会话快速切换对话框。
+const RECENT: &str = "agents-recent";
 const AGENTS_KEY: &str = "agents";
 /// 快捷指令是全局配置（不按项目拆分）：所有终端页面共用同一份，顺序由拖动排定。
 const QUICK_KEY: &str = "quick-commands";
@@ -30,6 +32,16 @@ const QUICK_POSITION_KEY: &str = "quick-position";
 const HISTORY_PREFIX: &str = "history:";
 /// 每个会话最多保留多少条命令历史。
 const HISTORY_LIMIT: usize = 500;
+/// 每个会话最近通知过的任务完成记录；拖动分屏、标签跨窗口迁移会让终端页面
+/// 重建并重放旧输出，同一次完成可能被识别多次，按完整完成状态行去重。
+const COMPLETION_PREFIX: &str = "completion:";
+/// 每个会话保留多少条任务完成记录。
+const COMPLETION_LIMIT: usize = 32;
+/// 每个会话的待用户操作提示去重记录；同一条授权/确认提示重放时不重复提醒。
+const ATTENTION_PREFIX: &str = "attention:";
+const ATTENTION_LIMIT: usize = 32;
+/// 通知正文里完成标识最多保留多少字符。
+const COMPLETION_SUMMARY_LIMIT: usize = 120;
 /// 终端里粘贴图片时，图片先写进插件私有目录（不需要 fs.* 授权），再把路径输入终端。
 const MAX_PASTED_IMAGE_BYTES: usize = 8 << 20;
 /// macOS：用 JXA 读 NSPasteboard，能拿到全部被复制的文件 URL。
@@ -136,6 +148,12 @@ struct Agent {
     /// 插件包内的相对 SVG 路径，或上传后保存的 PNG 数据 URI。
     #[serde(default)]
     icon: String,
+    /// 自定义任务完成通知匹配（正则，从状态行开头匹配，多个模式用 | 分隔）。
+    #[serde(default)]
+    notify_pattern: String,
+    /// 自定义「需要用户操作」提示匹配（授权/确认/等待输入）。
+    #[serde(default)]
+    action_pattern: String,
 }
 
 /// 一条快捷指令：终端页面底部的胶囊按钮，点一下就把内容输入终端并回车执行。
@@ -188,6 +206,12 @@ struct TerminalTabParams {
     /// 透明 PTY 代理脚本路径。
     #[serde(default)]
     broker_script: String,
+    /// 这个智能体的任务完成状态行匹配正则；为空时终端页使用默认匹配。
+    #[serde(default)]
+    notify_pattern: String,
+    /// 这个智能体的需要用户操作提示匹配正则；为空时终端页使用默认匹配。
+    #[serde(default)]
+    action_pattern: String,
 }
 
 /// 面板里的一条会话，按项目存储。
@@ -209,9 +233,19 @@ struct Session {
     /// 创建时间（Unix 毫秒），面板里显示在标题下方。
     #[serde(default)]
     created_ms: u64,
+    /// 最近一次打开/聚焦这个会话的时间（Unix 毫秒），「最近会话」按它排序。
+    /// 老会话没有这个字段时退回 created_ms。
+    #[serde(default)]
+    used_ms: u64,
     /// true 表示正在运行，false 表示已停止。
     #[serde(default)]
     running: bool,
+    /// 最近一轮任务是否已经完成（进程仍在运行时用于展示「已完成」状态）。
+    #[serde(default)]
+    task_done: bool,
+    /// 智能体是否正在等待用户确认/输入（展示「需要操作」状态）。
+    #[serde(default)]
+    needs_action: bool,
     /// 终端会话键：重新用同一个键打开会聚焦已有终端。
     #[serde(default)]
     key: String,
@@ -239,7 +273,7 @@ impl Plugin for AgentPanel {
         &mut self,
         id: &str,
         ctx: &Invocation,
-        _arg: Option<&str>,
+        arg: Option<&str>,
     ) -> Result<Option<String>, Error> {
         match id {
             "new" => {
@@ -252,6 +286,17 @@ impl Plugin for AgentPanel {
             }
             "open" => {
                 host::reveal_view(VIEW)?;
+                Ok(None)
+            }
+            // 通知按钮/终端页点击后聚焦对应会话的终端窗口。
+            "focus-terminal" => {
+                if let Some(reference) = arg.map(str::trim).filter(|text| !text.is_empty()) {
+                    self.focus_terminal_reference(reference, ctx);
+                }
+                Ok(None)
+            }
+            "recent" => {
+                self.open_recent(ctx)?;
                 Ok(None)
             }
             other => Err(Error::NotFound(other.into())),
@@ -296,6 +341,12 @@ impl Plugin for AgentPanel {
                         Some("session-exit") => changed |= mark_session_stopped(ctx, &key),
                         Some("global-search") => open_global_search(&key),
                         Some("search-everywhere") => open_search_everywhere(&key),
+                        Some("recent-sessions") => {
+                            let _ = self.open_recent(ctx);
+                        }
+                        Some("session-used") => {
+                            mark_session_used(ctx, &key);
+                        }
                         Some("ide-shortcut") => {
                             if let Some(command) = json_string_field(data, "command") {
                                 run_ide_command(&key, &command, "IDE 功能");
@@ -306,6 +357,8 @@ impl Plugin for AgentPanel {
                                 let _ = self.rename_by_key(&key, title, ctx);
                             }
                         }
+                        Some("task-done") => notify_task_done(&key, &message, ctx),
+                        Some("needs-action") => notify_needs_action(&key, &message, ctx),
                         _ => {}
                     }
                 }
@@ -349,6 +402,8 @@ fn mark_session_running(ctx: &Invocation, key: &str) -> bool {
         return false;
     }
     session.running = true;
+    session.task_done = false;
+    session.needs_action = false;
     let _ = save_sessions(ctx, &sessions);
     true
 }
@@ -358,12 +413,80 @@ fn mark_session_stopped(ctx: &Invocation, key: &str) -> bool {
     let Some(session) = sessions.iter_mut().find(|s| s.key == key) else {
         return false;
     };
-    if !session.running {
+    if !session.running && !session.task_done && !session.needs_action {
         return false;
     }
     session.running = false;
+    session.task_done = false;
+    session.needs_action = false;
     let _ = save_sessions(ctx, &sessions);
     true
+}
+
+/// 终端里出现任务完成标识：把仍在运行的会话标成「已完成」。
+fn mark_session_task_done(ctx: &Invocation, key: &str) -> bool {
+    let mut sessions = load_sessions(ctx);
+    let Some(session) = sessions.iter_mut().find(|s| s.key == key) else {
+        return false;
+    };
+    if !session.running || (session.task_done && !session.needs_action) {
+        return false;
+    }
+    session.task_done = true;
+    session.needs_action = false;
+    save_sessions(ctx, &sessions).is_ok()
+}
+
+/// 终端里出现授权/确认提示：把会话标成「需要操作」。
+fn mark_session_needs_action(ctx: &Invocation, key: &str) -> bool {
+    let mut sessions = load_sessions(ctx);
+    let Some(session) = sessions.iter_mut().find(|s| s.key == key) else {
+        return false;
+    };
+    if !session.running || (session.needs_action && !session.task_done) {
+        return false;
+    }
+    session.needs_action = true;
+    session.task_done = false;
+    save_sessions(ctx, &sessions).is_ok()
+}
+
+/// 用户提交了新输入：把「已完成」或「需要操作」的会话重新标记为「运行中」。
+fn mark_session_task_running(ctx: &Invocation, key: &str) -> bool {
+    let mut sessions = load_sessions(ctx);
+    let Some(session) = sessions.iter_mut().find(|s| s.key == key) else {
+        return false;
+    };
+    if !session.running || (!session.task_done && !session.needs_action) {
+        return false;
+    }
+    session.task_done = false;
+    session.needs_action = false;
+    save_sessions(ctx, &sessions).is_ok()
+}
+
+/// 会话最近一次使用时间：老记录没有 used_ms 时按创建时间算。
+fn session_used_ms(session: &Session) -> u64 {
+    if session.used_ms > 0 {
+        session.used_ms
+    } else {
+        session.created_ms
+    }
+}
+
+/// 终端页面获得焦点或重新可见时，更新会话的最近使用时间。
+/// 一秒内重复的焦点事件只记一次，避免来回切窗口时反复写存储。
+fn mark_session_used(ctx: &Invocation, key: &str) -> bool {
+    let mut sessions = load_sessions(ctx);
+    let Some(index) = sessions.iter().position(|s| s.key == key) else {
+        return false;
+    };
+    let now = now_ms();
+    if now.saturating_sub(session_used_ms(&sessions[index])) < 1_000 {
+        return false;
+    }
+    sessions[index].used_ms = now;
+    save_sessions(ctx, &sessions).is_ok()
 }
 
 /// 从宿主事件的 JSON 中读取字符串字段。
@@ -394,8 +517,8 @@ impl Views for AgentPanel {
         _viewport: Option<Viewport>,
         ctx: &Invocation,
     ) -> Result<View, Error> {
-        if view == DIALOG || view == PICKER {
-            // 配置和选择对话框都是 web 页，框架不会问这里；旧宿主万一问了也不报错。
+        if view == DIALOG || view == PICKER || view == RECENT {
+            // 配置、选择和最近会话对话框都是 web 页，框架不会问这里；旧宿主万一问了也不报错。
             return Ok(View::message(""));
         }
         if view != VIEW {
@@ -408,6 +531,7 @@ impl Views for AgentPanel {
         let html = PANEL_HTML.replace(DATA_SLOT, &script_json(&data.to_string()));
         Ok(View::new(Body::Html(html))
             .button(Button::new("configure", "配置智能体").icon("settings"))
+            .button(Button::new("recent", "最近会话").icon("history"))
             .button(Button::new("refresh", "刷新").icon("refresh"))
             .button(Button::new("new", "新建会话").icon("plus")))
     }
@@ -417,6 +541,7 @@ impl Views for AgentPanel {
             VIEW => match event {
                 ViewEvent::Button(button) if button == "new" => self.pick_agent(ctx),
                 ViewEvent::Button(button) if button == "configure" => host::reveal_view(DIALOG),
+                ViewEvent::Button(button) if button == "recent" => self.open_recent(ctx),
                 ViewEvent::Button(button) if button == "refresh" => {
                     push_sessions(ctx);
                     Ok(())
@@ -492,6 +617,14 @@ impl Views for AgentPanel {
                             Some("global-search") => open_global_search(&message.key),
                             // 终端里双击 Shift：调用 IDE 自带的「Search Everywhere」。
                             Some("search-everywhere") => open_search_everywhere(&message.key),
+                            // 终端里按 ⌘E：打开插件的「最近会话」快速切换。
+                            Some("recent-sessions") => {
+                                let _ = self.open_recent(ctx);
+                            }
+                            // 终端页面获得焦点/重新可见：把会话标记为最近使用过。
+                            Some("session-used") => {
+                                mark_session_used(ctx, &message.key);
+                            }
                             // 终端里的其它 OpenIDE 快捷键：调用对应的 IDE 动作。
                             Some("ide-shortcut") => {
                                 if let Some(command) = value["command"].as_str() {
@@ -538,11 +671,20 @@ impl Views for AgentPanel {
                                     &reply.to_string(),
                                 );
                             }
-                            // 用户执行一条命令后追加进这个会话的历史。
+                            // 用户执行一条命令后追加进这个会话的历史；同时把已完成的会话重新标成运行中。
                             Some("history-append") => {
                                 if let Some(text) = value["text"].as_str() {
                                     append_history(&message.key, text)?;
                                 }
+                                if mark_session_task_running(ctx, &message.key) {
+                                    push_sessions(ctx);
+                                }
+                            }
+                            // 终端里出现任务完成标识（如 Completed in 13min18s）：通知用户。
+                            Some("task-done") => notify_task_done(&message.key, &value, ctx),
+                            // 智能体停下来等待用户确认/输入：通知用户回来操作。
+                            Some("needs-action") => {
+                                notify_needs_action(&message.key, &value, ctx)
                             }
                             // 粘贴图片：落盘后把路径回给终端页面，由它输入到 PTY。
                             Some("paste-image") => {
@@ -574,6 +716,10 @@ impl Views for AgentPanel {
                 ViewEvent::Message(text) => self.picker_message(&text, ctx),
                 _ => Ok(()),
             },
+            RECENT => match event {
+                ViewEvent::Message(text) => self.recent_message(&text, ctx),
+                _ => Ok(()),
+            },
             _ => Err(Error::NotFound(view.into())),
         }
     }
@@ -600,13 +746,18 @@ impl AgentPanel {
             return;
         };
         let args = parse_args(&session.args);
-        let icon = effective_session_icon(&session, &load_agents());
+        let agents = load_agents();
+        let icon = effective_session_icon(&session, &agents);
+        let notify_pattern = notify_pattern_for_session(&session, &agents);
+        let action_pattern = action_pattern_for_session(&session, &agents);
         if open_agent_terminal(
             &session.key,
             &session_tab_title(&session),
             &session.command,
             &args,
             &icon,
+            &notify_pattern,
+            &action_pattern,
         )
         .is_ok()
         {
@@ -675,12 +826,24 @@ impl AgentPanel {
                 }
             }
         }
+        let configured_agents = load_agents();
+        let session = sessions
+            .iter()
+            .find(|session| session.key == key);
+        let notify_pattern = session
+            .map(|session| notify_pattern_for_session(session, &configured_agents))
+            .unwrap_or_default();
+        let action_pattern = session
+            .map(|session| action_pattern_for_session(session, &configured_agents))
+            .unwrap_or_default();
         let reply = json!({
             "op": "terminal-launch",
             "program": program,
             "args": args,
             "broker_id": broker_session_name(key),
             "broker_script": broker_script_file().unwrap_or_default(),
+            "notify_pattern": notify_pattern,
+            "action_pattern": action_pattern,
         });
         let _ = host::post_tab_message(WEB_TAB_ID, key, &reply.to_string());
     }
@@ -720,6 +883,29 @@ impl AgentPanel {
         }
     }
 
+    /// 打开「最近会话」对话框：先显示窗口，再推一次按最近使用时间排序的会话。
+    fn open_recent(&mut self, ctx: &Invocation) -> Result<(), Error> {
+        host::reveal_view(RECENT)?;
+        push_recent_sessions(ctx)
+    }
+
+    /// 最近会话对话框发来的加载和选择消息；选中的会话沿用面板的定位/恢复逻辑。
+    fn recent_message(&mut self, text: &str, ctx: &Invocation) -> Result<(), Error> {
+        let Ok(message) = serde_json::from_str::<Value>(text) else {
+            return Ok(());
+        };
+        match message.get("op").and_then(Value::as_str) {
+            Some("load") => push_recent_sessions(ctx),
+            Some("select") => {
+                let Some(id) = message.get("id").and_then(Value::as_str) else {
+                    return Ok(());
+                };
+                self.focus_session(id, ctx)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// 开一个终端并立即启动该智能体，然后在面板里加一条会话。
     fn launch(&mut self, agent: &Agent, ctx: &Invocation) -> Result<(), Error> {
         if ctx.project().is_none() {
@@ -729,12 +915,21 @@ impl AgentPanel {
         let args = parse_args(&agent.args);
         let id = new_id();
         let key = format!("agent-{id}");
-        let op = open_agent_terminal(&key, NEW_TITLE, &agent.command, &args, &agent.icon)?;
+        let op = open_agent_terminal(
+            &key,
+            NEW_TITLE,
+            &agent.command,
+            &args,
+            &agent.icon,
+            &agent.notify_pattern,
+            &agent.action_pattern,
+        )?;
         // 页面刚创建时还没监听消息，这里先发一次；页面 boot 时也会自己聚焦。
         let _ = host::post_tab_message(WEB_TAB_ID, &key, r#"{"op":"focus"}"#);
         self.schedule_terminal_focus(&key);
 
         let mut sessions = load_sessions(ctx);
+        let created_ms = now_ms();
         sessions.push(Session {
             id,
             title: NEW_TITLE.to_owned(),
@@ -742,8 +937,11 @@ impl AgentPanel {
             icon: agent.icon.clone(),
             command: agent.command.clone(),
             args: agent.args.clone(),
-            created_ms: now_ms(),
+            created_ms,
+            used_ms: created_ms,
             running: true,
+            task_done: false,
+            needs_action: false,
             key: key.clone(),
             op,
             sid: String::new(),
@@ -754,6 +952,22 @@ impl AgentPanel {
         Ok(())
     }
 
+    /// 按会话 key 或 id 聚焦它的终端：通知按钮和右下角提示点击时调用。
+    fn focus_terminal_reference(&mut self, reference: &str, ctx: &Invocation) {
+        let sessions = load_sessions(ctx);
+        let Some(session) = sessions
+            .iter()
+            .find(|session| session.key == reference || session.id == reference)
+            .cloned()
+        else {
+            return;
+        };
+        let result = self.focus_session(&session.id, ctx);
+        let select = json!({ "op": "select-session", "id": session.id });
+        let _ = host::post_view_message(VIEW, &select.to_string());
+        let _ = result;
+    }
+
     /// 点会话：定位到它的终端。同一个键重新打开会聚焦正在运行的终端；
     /// 已经退出的终端会按原来的命令重新启动。
     fn focus_session(&mut self, id: &str, ctx: &Invocation) -> Result<(), Error> {
@@ -761,6 +975,9 @@ impl AgentPanel {
         let Some(index) = sessions.iter().position(|session| session.id == id) else {
             return Ok(());
         };
+        let used_ms = now_ms();
+        let used_changed = sessions[index].used_ms != used_ms;
+        sessions[index].used_ms = used_ms;
         let session = sessions[index].clone();
         let tab = session_tab_title(&session);
         // 每次点击都先尝试绑定智能体自己的会话 id。若标签仍在，open_web_tab
@@ -805,7 +1022,17 @@ impl AgentPanel {
         // 同一个 key 重新打开：宿主会聚焦已有终端；终端已退出才会新起一个。
         let configured_agents = load_agents();
         let icon = effective_session_icon(&session, &configured_agents);
-        let op = open_agent_terminal(&session.key, &tab, &session.command, &args, &icon)?;
+        let notify_pattern = notify_pattern_for_session(&session, &configured_agents);
+        let action_pattern = action_pattern_for_session(&session, &configured_agents);
+        let op = open_agent_terminal(
+            &session.key,
+            &tab,
+            &session.command,
+            &args,
+            &icon,
+            &notify_pattern,
+            &action_pattern,
+        )?;
         // 标签已存在时宿主只会聚焦它，这里让终端页面把键盘焦点交给终端。
         let _ = host::post_tab_message(WEB_TAB_ID, &session.key, r#"{"op":"focus"}"#);
         self.schedule_terminal_focus(&session.key);
@@ -815,7 +1042,11 @@ impl AgentPanel {
             let _ = host::schedule(PROBE_TIMER, PROBE_DELAY_MS);
             let _ = host::post_tab_message(WEB_TAB_ID, &session.key, r#"{"op":"terminal-ping"}"#);
         }
-        if !session.running || session.op != op || fresh_start || sid_changed {
+        if !session.running || session.op != op || fresh_start || sid_changed || used_changed {
+            if !session.running || session.op != op || fresh_start || sid_changed {
+                sessions[index].task_done = false;
+                sessions[index].needs_action = false;
+            }
             sessions[index].running = true;
             sessions[index].op = op;
             save_sessions(ctx, &sessions)?;
@@ -959,6 +1190,7 @@ impl AgentPanel {
         self.queue_terminal_closes(&targets);
         for session in &targets {
             clear_history(&session.key);
+            clear_completions(&session.key);
         }
         let kept: Vec<Session> = sessions
             .into_iter()
@@ -991,6 +1223,7 @@ impl AgentPanel {
         self.queue_terminal_closes(&sessions);
         for session in &sessions {
             clear_history(&session.key);
+            clear_completions(&session.key);
         }
         save_sessions(ctx, &[])?;
         push_sessions(ctx);
@@ -1022,6 +1255,7 @@ impl AgentPanel {
         // 无论运行中还是已停止，都关闭对应的 Web Tab：已停止的会话也可能留着页面在后台。
         self.queue_terminal_closes(std::slice::from_ref(&session));
         clear_history(&session.key);
+        clear_completions(&session.key);
         sessions.remove(index);
         save_sessions(ctx, &sessions)?;
         push_sessions(ctx);
@@ -1092,6 +1326,8 @@ impl AgentPanel {
                     let command = item["command"].as_str().unwrap_or_default().trim();
                     let args = item["args"].as_str().unwrap_or_default().trim();
                     let icon = item["icon"].as_str().unwrap_or_default().trim();
+                    let notify_pattern = item["notify_pattern"].as_str().unwrap_or_default().trim();
+                    let action_pattern = item["action_pattern"].as_str().unwrap_or_default().trim();
 
                     if name.is_empty() && command.is_empty() {
                         continue;
@@ -1105,6 +1341,20 @@ impl AgentPanel {
                     if !icon.is_empty() && !is_valid_icon_value(icon) {
                         return post_dialog_error(&format!(
                             "智能体「{name}」的图标必须是相对 .svg 路径或上传的 PNG 图标。"
+                        ));
+                    }
+                    if notify_pattern.chars().count() > 200
+                        || notify_pattern.chars().any(|ch| matches!(ch, '\n' | '\r' | '\0'))
+                    {
+                        return post_dialog_error(&format!(
+                            "智能体「{name}」的完成通知匹配不能超过 200 个字符，也不能包含换行。"
+                        ));
+                    }
+                    if action_pattern.chars().count() > 200
+                        || action_pattern.chars().any(|ch| matches!(ch, '\n' | '\r' | '\0'))
+                    {
+                        return post_dialog_error(&format!(
+                            "智能体「{name}」的需要操作匹配不能超过 200 个字符，也不能包含换行。"
                         ));
                     }
                     if agents.iter().any(|agent| agent.name == name) {
@@ -1122,6 +1372,8 @@ impl AgentPanel {
                         command: command.to_owned(),
                         args: args.to_owned(),
                         icon: icon.to_owned(),
+                        notify_pattern: notify_pattern.to_owned(),
+                        action_pattern: action_pattern.to_owned(),
                     });
                 }
                 // 快捷指令是后加的：老页面只提交 agents 时保留原来的快捷指令配置。
@@ -1138,6 +1390,28 @@ impl AgentPanel {
                 if quick_changed {
                     // 已经打开的终端页面立即换成新的快捷指令。
                     push_quick_commands(ctx);
+                }
+                // 已经打开的终端页面立即应用新的完成通知与需要操作匹配。
+                let saved_agents = load_agents();
+                for session in load_sessions(ctx) {
+                    let completion = json!({
+                        "op": "completion-pattern",
+                        "pattern": notify_pattern_for_session(&session, &saved_agents),
+                    });
+                    let attention = json!({
+                        "op": "action-pattern",
+                        "pattern": action_pattern_for_session(&session, &saved_agents),
+                    });
+                    let _ = host::post_tab_message(
+                        WEB_TAB_ID,
+                        &session.key,
+                        &completion.to_string(),
+                    );
+                    let _ = host::post_tab_message(
+                        WEB_TAB_ID,
+                        &session.key,
+                        &attention.to_string(),
+                    );
                 }
                 post_dialog_state("已保存")?;
                 // 面板上的智能体数量跟着变。
@@ -1218,6 +1492,8 @@ fn open_agent_terminal(
     program: &str,
     args: &[String],
     icon: &str,
+    notify_pattern: &str,
+    action_pattern: &str,
 ) -> Result<String, Error> {
     let program = program.trim();
     if program.is_empty() {
@@ -1233,6 +1509,8 @@ fn open_agent_terminal(
         quick_position: load_quick_position(),
         broker_id: broker_session_name(key),
         broker_script: broker_script_file().unwrap_or_default(),
+        notify_pattern: notify_pattern.trim().to_owned(),
+        action_pattern: action_pattern.trim().to_owned(),
     })
     .map_err(|error| Error::Invalid(error.to_string()))?;
     let icon = icon.trim();
@@ -1274,6 +1552,24 @@ fn short_id(id: &str) -> String {
     format!("{:04x}", fnv1a(id.as_bytes()) as u16)
 }
 
+/// 会话对应智能体的完成通知匹配；旧配置为空时终端页使用默认匹配。
+fn notify_pattern_for_session(session: &Session, agents: &[Agent]) -> String {
+    agents
+        .iter()
+        .find(|agent| agent.command.trim() == session.command.trim())
+        .map(|agent| agent.notify_pattern.trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// 会话对应智能体的需要用户操作匹配；旧配置为空时终端页使用默认匹配。
+fn action_pattern_for_session(session: &Session, agents: &[Agent]) -> String {
+    agents
+        .iter()
+        .find(|agent| agent.command.trim() == session.command.trim())
+        .map(|agent| agent.action_pattern.trim().to_owned())
+        .unwrap_or_default()
+}
+
 /// 返回会话实际使用的 SVG 图标；兼容旧会话记录中缺少 icon 字段的情况。
 fn effective_session_icon(session: &Session, agents: &[Agent]) -> String {
     if !session.icon.trim().is_empty() {
@@ -1312,6 +1608,8 @@ fn panel_data(ctx: &Invocation) -> Value {
                 "icon": effective_session_icon(session, &agents),
                 "createdAt": session.created_ms,
                 "running": session.running,
+                "taskDone": session.task_done,
+                "needsAction": session.needs_action,
                 "short": short_id(&session.id),
             }))
             .collect::<Vec<_>>(),
@@ -1324,6 +1622,41 @@ fn panel_data(ctx: &Invocation) -> Value {
 fn push_sessions(ctx: &Invocation) {
     let data = panel_data(ctx);
     let _ = host::post_view_message(VIEW, &json!({ "op": "data", "data": data }).to_string());
+}
+
+/// 「最近会话」的数据：按最近使用时间倒序（老记录退回创建时间）。
+fn recent_sessions_data(ctx: &Invocation) -> Vec<Value> {
+    let mut sessions = load_sessions(ctx);
+    sessions.sort_by(|a, b| {
+        session_used_ms(b)
+            .cmp(&session_used_ms(a))
+            .then_with(|| b.created_ms.cmp(&a.created_ms))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    let agents = load_agents();
+    sessions
+        .iter()
+        .map(|session| {
+            json!({
+                "id": session.id,
+                "title": session.title,
+                "agent": session.agent,
+                "icon": effective_session_icon(session, &agents),
+                "running": session.running,
+                "taskDone": session.task_done,
+                "needsAction": session.needs_action,
+                "short": short_id(&session.id),
+                "usedAt": session_used_ms(session),
+                "createdAt": session.created_ms,
+            })
+        })
+        .collect()
+}
+
+/// 把最近会话列表推给「最近会话」对话框。
+fn push_recent_sessions(ctx: &Invocation) -> Result<(), Error> {
+    let sessions = recent_sessions_data(ctx);
+    host::post_view_message(RECENT, &json!({ "op": "state", "sessions": sessions }).to_string())
 }
 
 /// 把当前配置推给带图标的智能体选择对话框。
@@ -1357,6 +1690,8 @@ fn post_dialog_state(status: &str) -> Result<(), Error> {
                 "command": agent.command,
                 "args": agent.args,
                 "icon": agent.icon,
+                "notify_pattern": agent.notify_pattern,
+                "action_pattern": agent.action_pattern,
             })
         })
         .collect();
@@ -1456,6 +1791,166 @@ fn append_history(tab_key: &str, text: &str) -> Result<(), Error> {
 /// 会话被删掉时顺手清掉它的命令历史，避免存储里残留。
 fn clear_history(tab_key: &str) {
     let _ = host::storage::delete(&history_key(tab_key));
+}
+
+fn completion_key(tab_key: &str) -> String {
+    format!("{COMPLETION_PREFIX}{tab_key}")
+}
+
+fn attention_key(tab_key: &str) -> String {
+    format!("{ATTENTION_PREFIX}{tab_key}")
+}
+
+fn completion_fingerprint(summary: &str) -> String {
+    format!("{:016x}", fnv1a(summary.as_bytes()))
+}
+
+/// 一条任务完成去重记录：完整状态行的指纹与原文。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CompletionRecord {
+    fingerprint: String,
+    summary: String,
+}
+
+/// 记录中已有相同完成状态行时不再重复通知（拖动分界线重放旧输出也命中这里）。
+fn completion_dedup_hit(records: &[CompletionRecord], fingerprint: &str) -> bool {
+    records
+        .iter()
+        .any(|record| record.fingerprint == fingerprint)
+}
+
+/// 终端页面报告的智能体任务完成：同一会话里相同标记（包括重放旧输出）只通知一次，
+/// 然后通过宿主通知气泡提醒用户；IDE 窗口不在前台时宿主会同步到系统通知中心。
+fn notify_task_done(tab_key: &str, message: &Value, ctx: &Invocation) {
+    let Some(summary) = message["summary"]
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    else {
+        return;
+    };
+    let summary: String = summary.chars().take(COMPLETION_SUMMARY_LIMIT).collect();
+    // 通知消息的同时更新会话状态：侧边栏/最近会话显示「已完成」。
+    if mark_session_task_done(ctx, tab_key) {
+        push_sessions(ctx);
+    }
+    let fingerprint = completion_fingerprint(&summary);
+    let key = completion_key(tab_key);
+    let mut records: Vec<CompletionRecord> = host::storage::get(&key)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Vec<CompletionRecord>>(&raw).ok())
+        .unwrap_or_default();
+    if completion_dedup_hit(&records, &fingerprint) {
+        return;
+    }
+    records.push(CompletionRecord {
+        fingerprint: fingerprint.clone(),
+        summary: summary.clone(),
+    });
+    let excess = records.len().saturating_sub(COMPLETION_LIMIT);
+    if excess > 0 {
+        records.drain(0..excess);
+    }
+    if let Ok(raw) = serde_json::to_string(&records) {
+        let _ = host::storage::set(&key, &raw);
+    }
+    let session = load_sessions(ctx)
+        .into_iter()
+        .find(|session| session.key == tab_key);
+    let session_title = session
+        .as_ref()
+        .map(session_tab_title)
+        .unwrap_or_default();
+    let agent_name = session
+        .as_ref()
+        .map(|session| session.agent.trim())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("智能体")
+        .to_owned();
+    let body = if session_title.is_empty() {
+        summary.clone()
+    } else {
+        format!("{session_title}：{summary}")
+    };
+    let title = format!("{agent_name} 任务完成");
+    let action = NotificationAction::new("查看会话", "focus-terminal").argument(tab_key);
+    let _ = host::notify_with_actions(
+        NotificationLevel::Info,
+        &title,
+        &body,
+        &[action],
+    );
+}
+
+/// 终端页面报告的「需要用户操作」提示：授权/确认/等待输入时通知用户，
+/// 同时把会话状态更新为「需要操作」。
+fn notify_needs_action(tab_key: &str, message: &Value, ctx: &Invocation) {
+    let Some(summary) = message["summary"]
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    else {
+        return;
+    };
+    let summary: String = summary.chars().take(COMPLETION_SUMMARY_LIMIT).collect();
+    let context = message["context"].as_str().unwrap_or_default();
+    if mark_session_needs_action(ctx, tab_key) {
+        push_sessions(ctx);
+    }
+    // 授权提示经常整屏重绘，按「提示行 + 前文」指纹去重；重放旧输出不再重复提醒。
+    let mut seed = String::with_capacity(summary.len() + context.len() + 1);
+    seed.push_str(&summary);
+    seed.push('\n');
+    seed.push_str(context);
+    let fingerprint = format!("{:016x}", fnv1a(seed.as_bytes()));
+    let key = attention_key(tab_key);
+    let mut records: Vec<CompletionRecord> = host::storage::get(&key)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Vec<CompletionRecord>>(&raw).ok())
+        .unwrap_or_default();
+    if completion_dedup_hit(&records, &fingerprint) {
+        return;
+    }
+    records.push(CompletionRecord {
+        fingerprint,
+        summary: summary.clone(),
+    });
+    let excess = records.len().saturating_sub(ATTENTION_LIMIT);
+    if excess > 0 {
+        records.drain(0..excess);
+    }
+    if let Ok(raw) = serde_json::to_string(&records) {
+        let _ = host::storage::set(&key, &raw);
+    }
+    let session = load_sessions(ctx)
+        .into_iter()
+        .find(|session| session.key == tab_key);
+    let session_title = session
+        .as_ref()
+        .map(session_tab_title)
+        .unwrap_or_default();
+    let agent_name = session
+        .as_ref()
+        .map(|session| session.agent.trim())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("智能体")
+        .to_owned();
+    let body = if session_title.is_empty() {
+        summary.clone()
+    } else {
+        format!("{session_title}：{summary}")
+    };
+    let title = format!("{agent_name} 需要你操作");
+    let action = NotificationAction::new("查看会话", "focus-terminal").argument(tab_key);
+    let _ = host::notify_with_actions(NotificationLevel::Warning, &title, &body, &[action]);
+}
+
+/// 会话被删掉时顺手清掉它的任务完成与待操作提示去重记录。
+fn clear_completions(tab_key: &str) {
+    let _ = host::storage::delete(&completion_key(tab_key));
+    let _ = host::storage::delete(&attention_key(tab_key));
 }
 
 fn load_quick_position() -> Option<QuickPosition> {
@@ -2402,6 +2897,32 @@ mod host_tests {
         serde_json::from_str(&raw).unwrap_or_default()
     }
 
+    fn session_stub(
+        id: &str,
+        title: &str,
+        key: &str,
+        created_ms: u64,
+        used_ms: u64,
+        running: bool,
+    ) -> Session {
+        Session {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            agent: "Claude Code".to_owned(),
+            icon: "icons/claude.svg".to_owned(),
+            command: "claude".to_owned(),
+            args: "--dangerously-skip-permissions".to_owned(),
+            created_ms,
+            used_ms,
+            running,
+            task_done: false,
+            needs_action: false,
+            key: key.to_owned(),
+            op: String::new(),
+            sid: format!("sid-{id}"),
+        }
+    }
+
     #[test]
     fn the_plus_button_opens_one主体_web_tab_per_session() {
         let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
@@ -2444,6 +2965,8 @@ mod host_tests {
                     command: "claude".to_owned(),
                     args: String::new(),
                     icon: String::new(),
+                    notify_pattern: String::new(),
+                    action_pattern: String::new(),
                 },
                 &ctx,
             )
@@ -2475,6 +2998,8 @@ mod host_tests {
                     command: "claude".to_owned(),
                     args: String::new(),
                     icon: String::new(),
+                    notify_pattern: String::new(),
+                    action_pattern: String::new(),
                 },
                 &ctx,
             )
@@ -2512,6 +3037,8 @@ mod host_tests {
                     command: "claude".to_owned(),
                     args: "--dangerously-skip-permissions".to_owned(),
                     icon: String::new(),
+                    notify_pattern: String::new(),
+                    action_pattern: String::new(),
                 },
                 &ctx,
             )
@@ -2581,6 +3108,8 @@ mod host_tests {
                     command: "claude".to_owned(),
                     args: String::new(),
                     icon: String::new(),
+                    notify_pattern: String::new(),
+                    action_pattern: String::new(),
                 },
                 &ctx,
             )
@@ -2628,6 +3157,8 @@ mod host_tests {
                     command: "claude".to_owned(),
                     args: String::new(),
                     icon: String::new(),
+                    notify_pattern: String::new(),
+                    action_pattern: String::new(),
                 },
                 &ctx,
             )
@@ -2676,6 +3207,8 @@ mod host_tests {
                     command: "claude".to_owned(),
                     args: "--dangerously-skip-permissions".to_owned(),
                     icon: String::new(),
+                    notify_pattern: String::new(),
+                    action_pattern: String::new(),
                 },
                 &ctx,
             )
@@ -2868,7 +3401,7 @@ mod host_tests {
     fn uploaded_png_is_sent_as_web_tab_icon_data() {
         let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
         let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
-        open_agent_terminal("agent-png", "PNG", "claude", &[], png).unwrap();
+        open_agent_terminal("agent-png", "PNG", "claude", &[], png, "", "").unwrap();
         let tab = mock
             .web_tabs()
             .get(&(WEB_TAB_ID.to_owned(), "agent-png".to_owned()))
@@ -3272,6 +3805,229 @@ mod host_tests {
     }
 
     #[test]
+    fn task_completion_sends_a_notification_once_per_unique_completion() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        config(&mock);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel
+            .handle(
+                PICKER,
+                ViewEvent::Message(json!({ "op": "select", "id": "a1" }).to_string()),
+                &ctx,
+            )
+            .unwrap();
+        let session = stored_sessions(&mock)[0].clone();
+
+        let completion = json!({
+            "op": "task-done",
+            "summary": "Completed in 13min18s",
+            "context": "注意：流控覆盖走透明代理的会话\n└ Completed in 13min18s · ⚡ 161 tok/s"
+        });
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_message(session.key.clone(), completion.to_string()),
+                &ctx,
+            )
+            .unwrap();
+        let notifications = mock.notifications();
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(notifications[0].level, NotificationLevel::Info);
+        assert_eq!(notifications[0].title, "Claude Code 任务完成");
+        // 标题已经写明智能体，正文只保留会话标题和完成状态。
+        assert!(!notifications[0].body.contains("Claude Code"));
+        assert_eq!(notifications[0].body, "新会话：Completed in 13min18s");
+        // 通知发出时同步把会话标成任务已完成。
+        assert!(stored_sessions(&mock)[0].task_done);
+        assert!(
+            mock.view_messages()
+                .iter()
+                .any(|(view, text)| view == VIEW && text.contains(r#""taskDone":true"#))
+        );
+
+        // 用户提交新的输入后重新标成运行中。
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_message(
+                    session.key.clone(),
+                    json!({ "op": "history-append", "text": "再看一下" }).to_string(),
+                ),
+                &ctx,
+            )
+            .unwrap();
+        assert!(!stored_sessions(&mock)[0].task_done);
+        assert!(
+            mock.view_messages()
+                .iter()
+                .rev()
+                .any(|(view, text)| view == VIEW && text.contains(r#""taskDone":false"#))
+        );
+
+        // 拖动标签后透明代理重放旧输出：相同完成标识不再重复通知，但状态仍是已完成。
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_message(session.key.clone(), completion.to_string()),
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(mock.notifications().len(), 1);
+        assert!(stored_sessions(&mock)[0].task_done);
+
+        // 下一次任务完成：内容不同，照常通知。
+        let next = json!({
+            "op": "task-done",
+            "summary": "Completed in 2s",
+            "context": "已修复。\n└ Completed in 2s · ⚡ 90 tok/s"
+        });
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_message(session.key.clone(), next.to_string()),
+                &ctx,
+            )
+            .unwrap();
+        let notifications = mock.notifications();
+        assert_eq!(notifications.len(), 2);
+        assert!(notifications[1].body.contains("Completed in 2s"));
+    }
+
+    #[test]
+    fn an_approval_prompt_notifies_and_marks_the_session_needs_action() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        config(&mock);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel
+            .handle(
+                PICKER,
+                ViewEvent::Message(json!({ "op": "select", "id": "a1" }).to_string()),
+                &ctx,
+            )
+            .unwrap();
+        let session = stored_sessions(&mock)[0].clone();
+        let prompt = json!({
+            "op": "needs-action",
+            "summary": "Do you want to proceed?",
+            "context": "test approval"
+        });
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_message(session.key.clone(), prompt.to_string()),
+                &ctx,
+            )
+            .unwrap();
+        let notifications = mock.notifications();
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(notifications[0].level, NotificationLevel::Warning);
+        assert_eq!(notifications[0].title, "Claude Code 需要你操作");
+        assert_eq!(notifications[0].body, "新会话：Do you want to proceed?");
+        let saved = stored_sessions(&mock)[0].clone();
+        assert!(saved.needs_action);
+        assert!(!saved.task_done);
+        assert!(
+            mock.view_messages()
+                .iter()
+                .any(|(view, text)| view == VIEW && text.contains(r#""needsAction":true"#))
+        );
+
+        // 重放同一段授权提示：不重复通知，状态保持「需要操作」。
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_message(session.key.clone(), prompt.to_string()),
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(mock.notifications().len(), 1);
+        assert!(stored_sessions(&mock)[0].needs_action);
+
+        // 用户回应后提交新的输入：恢复「运行中」。
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_message(
+                    session.key.clone(),
+                    json!({ "op": "history-append", "text": "1" }).to_string(),
+                ),
+                &ctx,
+            )
+            .unwrap();
+        let saved = stored_sessions(&mock)[0].clone();
+        assert!(!saved.needs_action);
+        assert!(!saved.task_done);
+        assert!(
+            mock.view_messages()
+                .iter()
+                .rev()
+                .any(|(view, text)| view == VIEW && text.contains(r#""needsAction":false"#))
+        );
+
+        // 新的授权提示（不同前文）再次通知。
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_message(
+                    session.key.clone(),
+                    json!({
+                        "op": "needs-action",
+                        "summary": "Would you like to run the command?",
+                        "context": "another command"
+                    })
+                    .to_string(),
+                ),
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(mock.notifications().len(), 2);
+        assert!(stored_sessions(&mock)[0].needs_action);
+    }
+
+    #[test]
+    fn task_completion_without_a_summary_is_ignored() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        config(&mock);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        panel
+            .handle(
+                PICKER,
+                ViewEvent::Message(json!({ "op": "select", "id": "a1" }).to_string()),
+                &ctx,
+            )
+            .unwrap();
+        let session = stored_sessions(&mock)[0].clone();
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_message(
+                    session.key.clone(),
+                    json!({ "op": "task-done", "summary": "   " }).to_string(),
+                ),
+                &ctx,
+            )
+            .unwrap();
+        assert!(mock.notifications().is_empty());
+    }
+
+    #[test]
+    fn completion_dedup_matches_the_full_status_line() {
+        let first = completion_fingerprint("Completed in 2s · ⚡ 111 tok/s");
+        let second = completion_fingerprint("Completed in 2s · ⚡ 90 tok/s");
+        assert_ne!(first, second);
+        assert_eq!(first, completion_fingerprint("Completed in 2s · ⚡ 111 tok/s"));
+        let records = vec![CompletionRecord {
+            fingerprint: first.clone(),
+            summary: "Completed in 2s · ⚡ 111 tok/s".to_owned(),
+        }];
+        assert!(completion_dedup_hit(&records, &first));
+        assert!(!completion_dedup_hit(&records, &second));
+    }
+
+    #[test]
     fn renaming_from_the_terminal_updates_window_and_panel_without_echoing_back() {
         let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
         config(&mock);
@@ -3465,6 +4221,129 @@ mod host_tests {
         let params: TerminalTabParams =
             serde_json::from_str(tab.params.as_deref().unwrap()).unwrap();
         assert_eq!(params.quick_position.unwrap().left, 120.5);
+    }
+
+    #[test]
+    fn the_recent_dialog_lists_sessions_by_last_used_and_switches() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        let older = session_stub("older", "旧会话", "agent-older", 100, 300, false);
+        let newer = session_stub("newer", "新会话", "agent-newer", 200, 400, true);
+        // 老记录没有 used_ms，按创建时间排。
+        let legacy = session_stub("legacy", "老记录", "agent-legacy", 50, 0, false);
+        save_sessions(&ctx, &[older.clone(), newer, legacy]).unwrap();
+
+        panel
+            .handle(
+                RECENT,
+                ViewEvent::Message(json!({ "op": "load" }).to_string()),
+                &ctx,
+            )
+            .unwrap();
+        let state = mock
+            .view_messages()
+            .iter()
+            .rev()
+            .find_map(|(view, text)| {
+                (view == RECENT)
+                    .then(|| serde_json::from_str::<Value>(text).ok())
+                    .flatten()
+            })
+            .expect("recent state");
+        let list = state["sessions"].as_array().unwrap();
+        let ids: Vec<&str> = list
+            .iter()
+            .filter_map(|session| session["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["newer", "older", "legacy"]);
+        assert_eq!(list[0]["short"], short_id("newer"));
+        assert_eq!(list[0]["running"], true);
+        assert_eq!(list[0]["usedAt"], 400);
+        assert_eq!(list[2]["usedAt"], 50);
+
+        // 选中已停止的会话：按原 key 重新打开并带上恢复参数，同时刷新最近使用时间。
+        panel
+            .handle(
+                RECENT,
+                ViewEvent::Message(json!({ "op": "select", "id": "older" }).to_string()),
+                &ctx,
+            )
+            .unwrap();
+        let tab = mock
+            .web_tabs()
+            .get(&(WEB_TAB_ID.to_owned(), older.key.clone()))
+            .cloned()
+            .expect("reopened recent tab");
+        assert_eq!(tab.title, "旧会话");
+        let saved = stored_sessions(&mock);
+        let focused = saved.iter().find(|session| session.id == "older").unwrap();
+        assert!(focused.running);
+        assert!(focused.used_ms > 400);
+    }
+
+    #[test]
+    fn recent_dialog_opens_from_the_sidebar_button_and_command() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        let view = panel.render(VIEW, None, &ctx).unwrap();
+        assert!(view.toolbar.iter().any(|button| button.id == "recent"));
+
+        panel
+            .handle(VIEW, ViewEvent::Button("recent".to_owned()), &ctx)
+            .unwrap();
+        assert_eq!(mock.revealed_views(), vec![RECENT.to_owned()]);
+        assert!(
+            mock.view_messages()
+                .iter()
+                .any(|(view, text)| view == RECENT && text.contains(r#""op":"state""#))
+        );
+
+        panel.run_command("recent", &ctx, None).unwrap();
+        assert_eq!(mock.revealed_views(), vec![RECENT.to_owned(), RECENT.to_owned()]);
+    }
+
+    #[test]
+    fn terminal_focus_and_shortcut_update_recent_sessions() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        let session = session_stub("s1", "会话", "agent-s1", 100, 100, true);
+        save_sessions(&ctx, &[session.clone()]).unwrap();
+
+        // 终端页重新可见/获得焦点时发 session-used，刷新最近使用时间。
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_message(
+                    session.key.clone(),
+                    json!({ "op": "session-used" }).to_string(),
+                ),
+                &ctx,
+            )
+            .unwrap();
+        assert!(stored_sessions(&mock)[0].used_ms > 100);
+
+        // 终端页按 ⌘E 发 recent-sessions，打开最近会话对话框。
+        panel
+            .handle(
+                WEB_TAB_ID,
+                ViewEvent::from_tab_message(
+                    session.key.clone(),
+                    json!({ "op": "recent-sessions" }).to_string(),
+                ),
+                &ctx,
+            )
+            .unwrap();
+        assert!(mock.revealed_views().contains(&RECENT.to_owned()));
+
+        // 从面板或最近会话里选中会话也会刷新最近使用时间。
+        let mut saved = stored_sessions(&mock);
+        saved[0].used_ms = 50;
+        save_sessions(&ctx, &saved).unwrap();
+        panel.focus_session(&session.id, &ctx).unwrap();
+        assert!(stored_sessions(&mock)[0].used_ms > 50);
     }
 
     fn activate(id: &str) -> String {

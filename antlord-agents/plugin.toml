@@ -63,6 +63,13 @@ web = "web/picker.html"
 width = 520
 height = 420
 
+[[contributes.dialogs]]
+id = "agents-recent"
+title = "最近会话"
+web = "web/recent.html"
+width = 520
+height = 460
+
 [[contributes.commands]]
 id = "new"
 title = "antlord-agents: 新建会话"
@@ -76,7 +83,19 @@ category = "antlord-agents"
 icon = "icons/configure.svg"
 
 [[contributes.commands]]
+id = "recent"
+title = "antlord-agents: 最近会话"
+category = "antlord-agents"
+icon = "icons/recent.svg"
+
+[[contributes.commands]]
 id = "open"
 title = "antlord-agents: 打开面板"
+category = "antlord-agents"
+icon = "icons/open.svg"
+
+[[contributes.commands]]
+id = "focus-terminal"
+title = "antlord-agents: 聚焦会话终端"
 category = "antlord-agents"
 icon = "icons/open.svg"
