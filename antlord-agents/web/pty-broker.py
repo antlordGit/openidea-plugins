@@ -34,7 +34,10 @@ import tty
 MAX_BUFFER = 1 << 20
 FRAME = struct.Struct(">BI")
 LOG_NAME = "broker.log"
-LOG_LIMIT = 256 << 10
+# broker.log 上限 128 KiB，与插件侧 panel.log（128 KiB）合计 256 KiB。
+LOG_LIMIT = 128 << 10
+# 详细链路诊断默认关闭，只记录失败类别与阶段；需要排障时设置环境变量开启。
+DIAGNOSTIC = os.environ.get("ANTLORD_AGENTS_DEBUG") == "1"
 # 智能体退出后仍等待客户端接管的秒数（客户端可能刚启动，正在连接）。
 LINGER = 1.5
 # 写不动一个客户端时的超时：超过就断开它，避免整条会话被卡住。
@@ -49,7 +52,7 @@ MAX_QUEUE = MAX_BUFFER + (256 << 10)
 # 会由页面转义成两个 NUL，客户端还原后再转发给智能体。
 
 
-def log(message):
+def write_log(message):
     """Append one line next to this script; logging never breaks the relay."""
     try:
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), LOG_NAME)
@@ -66,6 +69,17 @@ def log(message):
             handle.write("%s %d %s\n" % (stamp, os.getpid(), message))
     except OSError:
         pass
+
+
+def log(message):
+    """Record a failure category and stage; always enabled."""
+    write_log(message)
+
+
+def debug(message):
+    """Record normal lifecycle diagnostics only when the diagnostic switch is on."""
+    if DIAGNOSTIC:
+        write_log(message)
 
 
 def socket_path(identifier):
@@ -112,7 +126,7 @@ def server(identifier, program, args):
             sys.stderr.write("broker: cannot run %s: %s\n" % (program, error))
             sys.stderr.flush()
             os._exit(127)
-    log("server start id=%s program=%s args=%s pid=%d" % (identifier, program, args, pid))
+    debug("server start pid=%d argc=%d" % (pid, len(args)))
     os.set_blocking(master, False)
     client = None
     received = bytearray()
@@ -147,7 +161,7 @@ def server(identifier, program, args):
                         except OSError:
                             pass
                     client = new_client
-                    log("server attached a client, replaying %d bytes" % len(output))
+                    debug("server attached a client, replaying %d bytes" % len(output))
                     received.clear()
                     if output:
                         try:
@@ -177,18 +191,27 @@ def server(identifier, program, args):
                             client = None
             if client is not None and client in ready:
                 try:
-                    received.extend(client.recv(65536))
+                    chunk = client.recv(65536)
                 except OSError:
+                    chunk = b""
+                if not chunk:
+                    # 对端正常关闭时 recv() 返回空字节；清理旧连接和半帧，避免下一轮反复空读。
                     received.clear()
-                    client.close()
+                    try:
+                        client.close()
+                    except OSError:
+                        pass
                     client = None
-                if client is None:
                     continue
+                received.extend(chunk)
                 while len(received) >= FRAME.size:
                     kind, size = FRAME.unpack(received[:FRAME.size])
                     if size > (1 << 20):
                         received.clear()
-                        client.close()
+                        try:
+                            client.close()
+                        except OSError:
+                            pass
                         client = None
                         break
                     if len(received) < FRAME.size + size:
@@ -208,7 +231,7 @@ def server(identifier, program, args):
                         except OSError:
                             pass
                     elif kind == ord("Q"):
-                        log("server got quit, ending %s" % program)
+                        debug("server got quit request")
                         kill_child(pid)
                         alive = False
                         break
@@ -218,7 +241,7 @@ def server(identifier, program, args):
                 except ChildProcessError:
                     waited = pid
                 if waited:
-                    log("server child %s ended" % program)
+                    debug("server child ended")
                     alive = False
                     linger_until = time.time() + LINGER
             elif time.time() > linger_until:
@@ -245,7 +268,7 @@ def server(identifier, program, args):
             os.unlink(path)
         except FileNotFoundError:
             pass
-        log("server stop id=%s" % identifier)
+        debug("server stop")
 
 
 def connect(path, timeout=5.0):
@@ -294,14 +317,14 @@ def terminal_size(fallback_cols, fallback_rows):
 
 def client(identifier, program, args, cols, rows):
     path = socket_path(identifier)
-    log("client start id=%s program=%s cols=%d rows=%d" % (identifier, program, cols, rows))
+    debug("client start pid=%d argc=%d cols=%d rows=%d" % (os.getpid(), len(args), cols, rows))
     try:
         client_socket = connect(path, 0.2)
-        log("client attached to a running server")
+        debug("client attached to a running server")
     except RuntimeError:
         try:
             start_server(identifier, program, args)
-            log("client started a server")
+            debug("client started a server")
         except OSError as error:
             log("client could not start a server: %s" % error)
             sys.stderr.write("broker: cannot start the relay server (%s)\n" % error)
@@ -309,7 +332,7 @@ def client(identifier, program, args, cols, rows):
             return 4
         try:
             client_socket = connect(path, 5.0)
-            log("client attached to the new server")
+            debug("client attached to the new server")
         except RuntimeError:
             log("client gave up waiting for the server")
             sys.stderr.write("broker: the relay server did not start\n")
@@ -444,7 +467,7 @@ def client(identifier, program, args, cols, rows):
                     # 宿主销毁这个 PTY 时 stdin 会立刻 EOF；但会话本身可能被
                     # 重建后重新附着，所以只停止转发输入，输出照常转发。
                     stdin_open = False
-                    log("client stdin closed, still relaying output")
+                    debug("client stdin closed, still relaying output")
             if socket_open and client_socket in ready:
                 try:
                     data = client_socket.recv(65536)
@@ -452,7 +475,7 @@ def client(identifier, program, args, cols, rows):
                     data = b""
                 if not data:
                     # 服务端结束或被新的客户端顶替：先把已收到的输出按 credit 排空。
-                    log("client socket closed, pending %d bytes" % len(pending_output))
+                    debug("client socket closed, pending %d bytes" % len(pending_output))
                     code = 3
                     socket_open = False
                     if not pending_output:
@@ -479,7 +502,7 @@ def client(identifier, program, args, cols, rows):
             client_socket.close()
         except OSError:
             pass
-        log("client stop code=%d" % code)
+        debug("client stop code=%d" % code)
     return code
 
 
@@ -488,7 +511,7 @@ def stop(identifier):
         sock = connect(socket_path(identifier), 0.5)
         sock.sendall(packet(ord("Q")))
         sock.close()
-        log("stop requested id=%s" % identifier)
+        debug("stop requested")
     except RuntimeError:
         pass
 

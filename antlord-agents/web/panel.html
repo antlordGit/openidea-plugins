@@ -74,6 +74,8 @@
   }
   .row:hover { background: var(--openidea-bg-hover, rgba(255, 255, 255, 0.06)); }
   .row.active { background: var(--openidea-bg-selected, rgba(76, 141, 255, 0.2)); }
+  .row.attention { background: rgba(248, 81, 73, 0.08); }
+  .row.attention:hover { background: rgba(248, 81, 73, 0.14); }
   /* 最左边的智能体图标：在会话行里垂直居中 */
   .lead { flex: 0 0 auto; display: flex; align-items: center; justify-content: center; }
   .agent-icon {
@@ -106,7 +108,22 @@
   .meta .state { flex: 0 0 auto; font-size: 11px; color: var(--openidea-fg-faint, #7a8290); }
   .meta .state.running { color: var(--openidea-success, #3fb950); }
   .meta .state.done { color: var(--openidea-accent, #4c8dff); }
-  .meta .state.attention { color: var(--openidea-warning, #d29922); }
+  .meta .state.attention {
+    display: inline-flex; align-items: center; gap: 4px;
+    color: var(--openidea-danger, #f85149); font-weight: 700;
+  }
+  .meta .state.attention::before {
+    content: '⚠';
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 14px; height: 14px;
+    color: #fff; font-size: 10px; line-height: 1;
+    background: #f85149; border-radius: 50%;
+    animation: attention-pulse 1.4s ease-in-out infinite;
+  }
+  @keyframes attention-pulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(248, 81, 73, .42); }
+    50% { box-shadow: 0 0 0 4px rgba(248, 81, 73, 0); }
+  }
   /* 右侧操作列：上面是关闭会话按钮，下方同一列是勾选框 */
   .row .side {
     position: absolute; right: 6px; top: 6px;
@@ -221,6 +238,11 @@
   var collapsed = {};   // 按日期分组的折叠状态
   var selected = {};    // 多选：id -> true
   var activeId = '';
+  // 已挂载的会话行节点：状态字段变化时原地更新，避免整表重建。
+  var rowNodes = {};
+  // 正在行内改名的会话；期间收到结构变化先暂存最后一份快照。
+  var renamingId = '';
+  var pendingData = null;
   // 用来识别插件推来的“新建会话”数据；新会话出现时自动选中它。
   var knownSessionIds = {};
   state.sessions.forEach(function (session) { knownSessionIds[session.id] = true; });
@@ -267,14 +289,7 @@
     };
   }
 
-  var syncPausedUntil = 0;
-
   function post(message) {
-    // 会弹宿主确认框/对话框的操作：先暂停定时 sync，免得确认框排在同步消息后面。
-    if (message && (message.op === 'remove' || message.op === 'removeMany' || message.op === 'clearAll'
-      || message.op === 'activate' || message.op === 'rename' || message.op === 'new' || message.op === 'configure')) {
-      syncPausedUntil = Date.now() + 5000;
-    }
     try {
       if (typeof HOST.postMessage === 'function') HOST.postMessage(JSON.stringify(message));
     } catch (error) { /* the frame is gone */ }
@@ -347,10 +362,10 @@
     var running = !!session.running;
     var taskDone = running && !!session.taskDone;
     var needsAction = running && !!session.needsAction;
-    var stateLabel = !running ? '已停止' : (needsAction ? '需要操作' : (taskDone ? '已完成' : '运行中'));
+    var stateLabel = !running ? '已停止' : (needsAction ? '需要你确认' : (taskDone ? '已完成' : '运行中'));
     var stateClass = !running ? 'state stopped' : (needsAction ? 'state attention' : (taskDone ? 'state done' : 'state running'));
     var picked = !!selected[session.id];
-    var node = element('div', 'row' + (running ? ' running' : '') + (session.id === activeId ? ' active' : '')
+    var node = element('div', 'row' + (running ? ' running' : '') + (needsAction ? ' attention' : '') + (session.id === activeId ? ' active' : '')
       + (picked ? ' selected' : ''));
     node.title = stateLabel + ' · 创建于 ' + fullTime(session.createdAt)
       + (running ? '\n点击定位到终端' : '\n点击恢复会话并重新打开终端');
@@ -392,22 +407,33 @@
       input.className = 'rename';
       input.value = session.title || '';
       input.maxLength = 40;
+      renamingId = session.id;
       title.textContent = '';
       title.appendChild(input);
       input.focus();
       input.select();
+      var finishRename = function () {
+        if (renamingId === session.id) renamingId = '';
+        if (pendingData !== null) {
+          var data = pendingData;
+          pendingData = null;
+          applyData(data);
+        } else {
+          render();
+        }
+      };
       input.addEventListener('click', function (inner) { inner.stopPropagation(); });
       input.addEventListener('keydown', function (inner) {
         inner.stopPropagation();
         if (inner.key === 'Enter') {
           var next = input.value.trim();
           if (next && next !== session.title) post({ op: 'rename', id: session.id, title: next });
-          render();
+          finishRename();
         } else if (inner.key === 'Escape') {
-          render();
+          finishRename();
         }
       });
-      input.addEventListener('blur', function () { render(); });
+      input.addEventListener('blur', finishRename);
     }
     title.addEventListener('dblclick', function (event) {
       event.stopPropagation();
@@ -480,7 +506,59 @@
         post({ op: 'activate', id: session.id });
       }, 220);
     });
+    rowNodes[session.id] = node;
     return node;
+  }
+
+  // 状态展示优先级与 row() 保持一致：已停止 > 需要确认 > 已完成 > 运行中。
+  function presentation(s) {
+    if (!s.running) return ['stopped', '已停止'];
+    if (s.needsAction) return ['attention', '需要你确认'];
+    if (s.taskDone) return ['done', '已完成'];
+    return ['running', '运行中'];
+  }
+
+  function patchStatus(node, s) {
+    var label = node.querySelector('.meta .state');
+    if (!label) return false;
+    var info = presentation(s);
+    var kind = info[0];
+    var text = info[1];
+    node.classList.toggle('running', !!s.running);
+    node.classList.toggle('attention', kind === 'attention');
+    label.className = 'state ' + kind;
+    label.textContent = text;
+    node.title = text + ' · 创建于 ' + fullTime(s.createdAt)
+      + (s.running ? '\n点击定位到终端' : '\n点击恢复会话并重新打开终端');
+    return true;
+  }
+
+  function sameStructure(a, b) {
+    if (a.project !== b.project || a.agentCount !== b.agentCount || a.sessions.length !== b.sessions.length) return false;
+    for (var i = 0; i < a.sessions.length; i++) {
+      var x = a.sessions[i];
+      var y = b.sessions[i];
+      if (x.id !== y.id || x.title !== y.title || x.icon !== y.icon || x.agent !== y.agent
+        || x.short !== y.short || x.createdAt !== y.createdAt) return false;
+    }
+    return true;
+  }
+
+  function patchVisibleRows(previousState, nextState) {
+    for (var i = 0; i < nextState.sessions.length; i++) {
+      var session = nextState.sessions[i];
+      if (!matches(session)) continue;
+      var old = previousState.sessions[i];
+      // 结构一致时同一索引对应相同 ID；状态字段未变化的行不重写 DOM。
+      if (old && old.id === session.id
+        && old.running === session.running && old.taskDone === session.taskDone
+        && old.needsAction === session.needsAction) {
+        continue;
+      }
+      var node = rowNodes[session.id];
+      if (!node || !patchStatus(node, session)) return false;
+    }
+    return true;
   }
 
   function group(title, key, sessions) {
@@ -594,6 +672,7 @@
   }
 
   function render() {
+    rowNodes = {};
     listEl.textContent = '';
     var visible = visibleSessions();
 
@@ -659,12 +738,6 @@
     post({ op: 'clearAll' });
   });
 
-  // 面板开着的时候定期让插件核对一次：终端是否还活着、终端里有没有 /rename 过。
-  setInterval(function () {
-    if (Date.now() < syncPausedUntil) return;
-    if (typeof HOST.postMessage === 'function') HOST.postMessage(JSON.stringify({ op: 'sync' }));
-  }, 700);
-
   if (typeof HOST.onMessage === 'function') {
     HOST.onMessage(function (text) {
       var message;
@@ -702,33 +775,49 @@
         return;
       }
       if (message && message.op === 'data') {
-        var previousSessions = state.sessions;
-        var previousIds = knownSessionIds;
-        state = normalize(message.data);
-
-        // 插件推来新会话后，默认高亮刚刚创建的那一条，而不是保留上次选中的旧会话。
-        var added = state.sessions.filter(function (session) {
-          return !previousIds[session.id] && !knownSessionIds[session.id];
-        });
-        if (!added.length && previousSessions.length === 0 && state.sessions.length === 1) {
-          added = state.sessions.slice();
-        }
-        if (added.length) {
-          added.sort(function (a, b) {
-            return (b.createdAt || 0) - (a.createdAt || 0);
-          });
-          activeId = added[0].id;
-        }
-        knownSessionIds = {};
-        state.sessions.forEach(function (session) { knownSessionIds[session.id] = true; });
-
-        // 已经被删掉的会话不再算选中。
-        var alive = {};
-        state.sessions.forEach(function (session) { if (selected[session.id]) alive[session.id] = true; });
-        selected = alive;
-        render();
+        applyData(message.data);
       }
     });
+  }
+
+  function applyData(raw) {
+    var previousState = state;
+    var next = normalize(raw);
+    var structural = !sameStructure(previousState, next);
+    if (renamingId && structural) {
+      // 编辑中的标题遇到结构变更时暂存最后一份快照，提交或取消编辑后再协调。
+      pendingData = raw;
+      return;
+    }
+    var previousIds = knownSessionIds;
+    state = next;
+
+    // 插件推来新会话后，默认高亮刚刚创建的那一条，而不是保留上次选中的旧会话。
+    var added = state.sessions.filter(function (session) {
+      return !previousIds[session.id] && !knownSessionIds[session.id];
+    });
+    if (!added.length && previousState.sessions.length === 0 && state.sessions.length === 1) {
+      added = state.sessions.slice();
+    }
+    if (added.length) {
+      added.sort(function (a, b) {
+        return (b.createdAt || 0) - (a.createdAt || 0);
+      });
+      activeId = added[0].id;
+    }
+    knownSessionIds = {};
+    state.sessions.forEach(function (session) { knownSessionIds[session.id] = true; });
+
+    // 已经被删掉的会话不再算选中。
+    var alive = {};
+    state.sessions.forEach(function (session) { if (selected[session.id]) alive[session.id] = true; });
+    selected = alive;
+
+    if (!structural && patchVisibleRows(previousState, state)) {
+      renderBulk();
+      return;
+    }
+    render();
   }
 
   render();

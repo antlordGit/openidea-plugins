@@ -66,6 +66,8 @@
     cursor: pointer;
   }
   .session.active { background: var(--openidea-bg-selected, rgba(76, 141, 255, 0.22)); }
+  .session.attention { background: rgba(248, 81, 73, 0.08); }
+  .session.attention:hover { background: rgba(248, 81, 73, 0.14); }
   .agent-icon {
     display: inline-flex;
     align-items: center;
@@ -104,7 +106,22 @@
   .meta .state { flex: 0 0 auto; color: var(--openidea-fg-faint, #7a8290); }
   .meta .state.running { color: var(--openidea-success, #3fb950); }
   .meta .state.done { color: var(--openidea-accent, #4c8dff); }
-  .meta .state.attention { color: var(--openidea-warning, #d29922); }
+  .meta .state.attention {
+    display: inline-flex; align-items: center; gap: 4px;
+    color: var(--openidea-danger, #f85149); font-weight: 700;
+  }
+  .meta .state.attention::before {
+    content: '⚠';
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 14px; height: 14px;
+    color: #fff; font-size: 10px; line-height: 1;
+    background: #f85149; border-radius: 50%;
+    animation: attention-pulse 1.4s ease-in-out infinite;
+  }
+  @keyframes attention-pulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(248, 81, 73, .42); }
+    50% { box-shadow: 0 0 0 4px rgba(248, 81, 73, 0); }
+  }
   .time {
     flex: 0 0 auto;
     align-self: flex-start;
@@ -272,9 +289,9 @@
       var running = !!session.running;
       var taskDone = running && !!session.taskDone;
       var needsAction = running && !!session.needsAction;
-      var stateLabel = !running ? "已停止" : (needsAction ? "需要操作" : (taskDone ? "已完成" : "运行中"));
+      var stateLabel = !running ? "已停止" : (needsAction ? "需要你确认" : (taskDone ? "已完成" : "运行中"));
       var stateClass = !running ? "state" : (needsAction ? "state attention" : (taskDone ? "state done" : "state running"));
-      var li = element("li", "session" + (running ? " running" : ""));
+      var li = element("li", "session" + (running ? " running" : "") + (needsAction ? " attention" : ""));
       li.setAttribute("role", "option");
       li.setAttribute("aria-selected", i === index ? "true" : "false");
       li.title = stateLabel + " · 最近使用 " + formatTime(session.usedAt);

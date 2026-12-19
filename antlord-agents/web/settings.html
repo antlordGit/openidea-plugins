@@ -16,7 +16,7 @@
     -webkit-font-smoothing: antialiased;
   }
 
-  /* 两个标签页：配置智能体 / 配置快捷指令。 */
+  /* 三个标签页：配置智能体 / 配置快捷指令 / 日志。 */
   .tabs {
     flex: 0 0 auto; display: flex; gap: 2px;
     padding: 8px 20px 0;
@@ -39,6 +39,72 @@
 
   .pane { flex: 1 1 auto; min-height: 0; display: none; }
   .pane.active { display: flex; flex-direction: column; }
+
+  .options {
+    flex: 0 0 auto; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 10px 20px 0;
+  }
+  .options label { font-size: 12px; color: var(--openidea-fg-muted, #8b93a1); }
+  .check {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12px; color: var(--openidea-fg-muted, #8b93a1); cursor: pointer; user-select: none;
+  }
+  .check input {
+    width: 14px; height: 14px; padding: 0; margin: 0;
+    accent-color: var(--openidea-accent, #4c8dff);
+    background: transparent; border: 0; border-radius: 3px; cursor: pointer;
+  }
+  .options select {
+    height: 28px; padding: 0 8px; font: inherit; font-size: 12px;
+    color: var(--openidea-fg, #cdd3dd);
+    background: var(--openidea-bg-input, rgba(255, 255, 255, 0.05));
+    border: 1px solid var(--openidea-border, rgba(255, 255, 255, 0.13));
+    border-radius: 6px; outline: none;
+  }
+  .options select:focus { border-color: var(--openidea-focus-ring, var(--openidea-accent, #4c8dff)); }
+
+  .log-card .log-title {
+    font-size: 13px; font-weight: 600; margin-bottom: 10px;
+    color: var(--openidea-fg-strong, #e6eaf2);
+  }
+  .log-card .log-desc {
+    font-size: 11px; line-height: 1.5;
+    color: var(--openidea-fg-faint, #7a8290);
+    margin-top: 6px;
+  }
+  .log-actions { margin-top: 10px; }
+  .log-row { margin-bottom: 12px; }
+  .log-row:last-child { margin-bottom: 0; }
+  .log-label {
+    font-size: 11px; margin-bottom: 4px;
+    color: var(--openidea-fg-muted, #8b93a1);
+  }
+  .log-cmd {
+    display: flex; align-items: flex-start; gap: 8px;
+    padding: 8px 10px;
+    background: var(--openidea-bg-input, rgba(255, 255, 255, 0.05));
+    border: 1px solid var(--openidea-border, rgba(255, 255, 255, 0.1));
+    border-radius: 6px;
+  }
+  .log-cmd code {
+    flex: 1 1 auto; min-width: 0;
+    font-family: var(--openidea-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 11px; line-height: 1.5;
+    color: var(--openidea-fg, #cdd3dd);
+    word-break: break-all; user-select: all;
+  }
+  .copy-btn {
+    flex: 0 0 auto;
+    height: 24px; padding: 0 10px;
+    font: inherit; font-size: 11px; cursor: pointer; white-space: nowrap;
+    color: var(--openidea-fg, #cdd3dd);
+    background: var(--openidea-bg-button, rgba(255, 255, 255, 0.06));
+    border: 1px solid var(--openidea-border-button, rgba(255, 255, 255, 0.16));
+    border-radius: 6px;
+    transition: background 0.12s ease;
+  }
+  .copy-btn:hover { background: var(--openidea-bg-hover, rgba(255, 255, 255, 0.1)); }
+  .copy-btn:focus-visible { outline: none; border-color: var(--openidea-focus-ring, var(--openidea-accent, #4c8dff)); }
 
   .agents { flex: 1 1 auto; overflow-y: auto; padding: 14px 20px 10px; }
 
@@ -142,6 +208,17 @@
   textarea.mono { font-family: var(--openidea-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 12px; line-height: 1.5; }
   textarea::placeholder { color: var(--openidea-fg-faint, #7a8290); }
 
+  .field .hint {
+    font-size: 11px; line-height: 1.45;
+    color: var(--openidea-fg-faint, #7a8290);
+  }
+  .field .hint .hint-link {
+    padding: 0; border: 0; background: transparent;
+    font: inherit; color: var(--openidea-accent, #4c8dff);
+    cursor: pointer; text-decoration: underline;
+  }
+  .field .hint .hint-link:hover { opacity: 0.85; }
+  .field .hint .hint-link:focus-visible { outline: 1px solid var(--openidea-focus-ring, var(--openidea-accent, #4c8dff)); outline-offset: 2px; border-radius: 3px; }
   .control .pick {
     flex: 0 0 auto; height: 30px; padding: 0 10px; font: inherit; font-size: 12px; cursor: pointer;
     white-space: nowrap;
@@ -198,6 +275,16 @@
 <div class="tabs" role="tablist">
   <button class="tab active" id="tab-agents" type="button" role="tab" aria-selected="true" data-tab="agents">配置智能体</button>
   <button class="tab" id="tab-quick" type="button" role="tab" aria-selected="false" data-tab="quick">配置快捷指令</button>
+  <button class="tab" id="tab-log" type="button" role="tab" aria-selected="false" data-tab="log">日志</button>
+</div>
+
+<div class="options">
+  <label for="scrollback">终端回滚行数（下次打开终端页面时生效）</label>
+  <select id="scrollback">
+    <option value="1000">1000 行</option>
+    <option value="2000">2000 行</option>
+    <option value="5000" selected>5000 行（默认）</option>
+  </select>
 </div>
 
 <div class="pane active" id="pane-agents" role="tabpanel">
@@ -205,6 +292,45 @@
 </div>
 <div class="pane" id="pane-quick" role="tabpanel">
   <div class="agents" id="quick"></div>
+</div>
+<div class="pane" id="pane-log" role="tabpanel">
+  <div class="agents">
+    <div class="card log-card">
+      <label class="check" for="diagnostic-log">
+        <input id="diagnostic-log" type="checkbox">
+        详细诊断日志（下次打开终端页面时生效）
+      </label>
+      <div class="log-desc">开启后终端文本会写入插件私有目录的 panel.log，开启后需重新打开终端页面才会记录。日志保留行数与终端回滚行数一致，只保留最新内容。</div>
+      <div class="log-actions">
+        <button class="copy-btn" id="clear-logs" type="button">清除日志</button>
+      </div>
+    </div>
+    <div class="card log-card">
+      <div class="log-title">查看日志命令</div>
+      <div class="log-desc" style="margin-top:0;margin-bottom:10px;">清除日志会同时清空 panel.log 和 broker.log。</div>
+      <div class="log-row">
+        <div class="log-label">macOS</div>
+        <div class="log-cmd">
+          <code id="log-cmd-mac"></code>
+          <button class="copy-btn" type="button" data-copy="mac">复制</button>
+        </div>
+      </div>
+      <div class="log-row">
+        <div class="log-label">Linux</div>
+        <div class="log-cmd">
+          <code id="log-cmd-linux"></code>
+          <button class="copy-btn" type="button" data-copy="linux">复制</button>
+        </div>
+      </div>
+      <div class="log-row">
+        <div class="log-label">Windows PowerShell</div>
+        <div class="log-cmd">
+          <code id="log-cmd-win"></code>
+          <button class="copy-btn" type="button" data-copy="win">复制</button>
+        </div>
+      </div>
+    </div>
+  </div>
 </div>
 
 <footer>
@@ -235,6 +361,68 @@
   var quickEl = document.getElementById('quick');
   var statusEl = document.getElementById('status');
   var addEl = document.getElementById('add');
+  var scrollbackEl = document.getElementById('scrollback');
+  var diagnosticEl = document.getElementById('diagnostic-log');
+  var SCROLLBACK_VALUES = [1000, 2000, 5000];
+  var LOG_COMMANDS = {
+    mac: 'tail -f "$HOME/Library/Application Support/ai.l0ng.openidea/plugins/.data/antlord.agent-panel/files/panel.log"',
+    linux: 'tail -f "$HOME/.local/share/ai.l0ng.openidea/plugins/.data/antlord.agent-panel/files/panel.log"',
+    win: 'Get-Content -Wait -Tail 50 "$env:APPDATA\\ai.l0ng.openidea\\plugins\\.data\\antlord.agent-panel\\files\\panel.log"'
+  };
+  Object.keys(LOG_COMMANDS).forEach(function (key) {
+    var node = document.getElementById('log-cmd-' + key);
+    if (node) node.textContent = LOG_COMMANDS[key];
+  });
+
+  function fallbackCopy(text) {
+    var area = document.createElement('textarea');
+    area.value = text;
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (error) { ok = false; }
+    area.remove();
+    return ok;
+  }
+
+  function copyLogCommand(button) {
+    var key = button.getAttribute('data-copy');
+    var text = LOG_COMMANDS[key] || '';
+    if (!text) return;
+    var done = function (ok) {
+      button.textContent = ok ? '已复制' : '复制失败';
+      window.setTimeout(function () { button.textContent = '复制'; }, 1200);
+      setStatus(ok ? '已复制日志命令。' : '复制失败，请手动选择命令文本。', ok ? 'ok' : 'error');
+    };
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(text).then(function () { done(true); }, function () {
+        done(fallbackCopy(text));
+      });
+    } else {
+      done(fallbackCopy(text));
+    }
+  }
+
+  Array.prototype.forEach.call(document.querySelectorAll('.copy-btn'), function (button) {
+    button.addEventListener('click', function () { copyLogCommand(button); });
+  });
+
+  var clearLogsEl = document.getElementById('clear-logs');
+  clearLogsEl.addEventListener('click', function () {
+    post({ op: 'clear-logs' });
+    setStatus('正在清除日志…', '');
+  });
+
+  function fillScrollback(message) {
+    var value = message && SCROLLBACK_VALUES.indexOf(message.scrollback) >= 0 ? message.scrollback : 5000;
+    scrollbackEl.value = String(value);
+  }
+
+  function fillDiagnostic(message) {
+    diagnosticEl.checked = !!(message && message.diagnostic_log === true);
+  }
 
   function post(message) {
     try {
@@ -252,6 +440,24 @@
     if (className) node.className = className;
     if (text !== undefined && text !== null) node.textContent = text;
     return node;
+  }
+
+  // 关键字说明：带可点击的「日志」标签页跳转链接。
+  function keywordHint(prefix) {
+    var hint = element('div', 'hint');
+    hint.appendChild(document.createTextNode(
+      prefix + '不确定填什么时，可在'));
+    var link = element('button', 'hint-link', '日志');
+    link.type = 'button';
+    link.title = '打开日志标签页';
+    link.addEventListener('click', function () {
+      switchTab('log');
+      setStatus('', '');
+    });
+    hint.appendChild(link);
+    hint.appendChild(document.createTextNode(
+      '页开启详细诊断日志并重新打开终端页面，查看 panel.log 里记录的终端输出文本（term: 开头的行），再根据实际输出内容挑选关键字。'));
+    return hint;
   }
 
   function field(labelText, value, placeholder, mono, wide) {
@@ -364,20 +570,36 @@
     var command = field('命令', agent.command, '例如 claude、codex、npx', true);
     var args = field('参数', agent.args, '例如 --dangerously-skip-permissions', true);
     var icon = field('图标', iconDisplay(agent.icon), 'SVG 路径或上传 PNG', true, true);
-    var notify = field(
-      '完成通知匹配',
-      agent.notify_pattern,
-      '正则，从状态行开头匹配，例如 Completed in|Worked for；留空默认两者都兼容',
-      true,
-      true
-    );
-    var action = field(
-      '需要操作匹配',
-      agent.action_pattern,
-      '正则，从状态行开头匹配，例如 Do you want to|Would you like to；留空默认覆盖常见授权确认',
-      true,
-      true
-    );
+    // 触发消息通知的关键字：每行一个关键字，任意一行在终端输出里出现就立即通知；留空使用默认关键字。
+    var notifyBox = element('div', 'field wide');
+    notifyBox.appendChild(element('label', '', '触发消息通知的关键字'));
+    var notifyInput = document.createElement('textarea');
+    notifyInput.className = 'mono';
+    notifyInput.rows = 4;
+    notifyInput.value = agent.notify_pattern || '';
+    notifyInput.placeholder = '每行一个关键字，终端输出里只要出现任意一个就立即通知\n例如：\nCompleted in\nWorked for\nDo you want to\n留空使用默认关键字';
+    notifyInput.spellcheck = false;
+    notifyBox.appendChild(notifyInput);
+    notifyBox.appendChild(keywordHint(
+      '使用方式：一行一个关键字（普通文本，不是正则），不区分大小写。终端输出里出现任意一个关键字就立即弹出消息通知。' +
+      '例如填 Completed in，终端出现 Completed in 13min18s 时马上通知；填 Do you want to，出现授权确认时马上通知。' +
+      '留空时使用内置默认关键字。'));
+    var notify = { box: notifyBox, input: notifyInput };
+    // 需要用户操作的关键字：每行一个，任意一个出现在终端输出里就标为「需要你确认」并通知。
+    var actionBox = element('div', 'field wide');
+    actionBox.appendChild(element('label', '', '需要用户操作的关键字'));
+    var actionInput = document.createElement('textarea');
+    actionInput.className = 'mono';
+    actionInput.rows = 4;
+    actionInput.value = agent.action_pattern || '';
+    actionInput.placeholder = '每行一个关键字，终端输出里出现任意一个就标为需要你确认\n例如：\nDo you want to\n需要确认\nAsk\n留空使用默认关键字';
+    actionInput.spellcheck = false;
+    actionBox.appendChild(actionInput);
+    actionBox.appendChild(keywordHint(
+      '使用方式：一行一个关键字（普通文本，不是正则），不区分大小写。终端输出里出现任意一个关键字，' +
+      '会立即弹出「需要你操作」通知，并在会话列表显示「需要你确认」状态。' +
+      '例如填 Ask，mcode 出现 Ask 选择面板时就会标为需要你确认。留空时使用内置默认关键字。'));
+    var action = { box: actionBox, input: actionInput };
     icon.input._iconValue = agent.icon || '';
     icon.input._displayValue = icon.input.value;
     var pick = element('button', 'pick', '上传 PNG');
@@ -443,7 +665,7 @@
       updatePreview();
     }
 
-    [nameInput, command.input, args.input, notify.input, icon.input].forEach(function (input) {
+    [nameInput, command.input, args.input, notify.input, action.input, icon.input].forEach(function (input) {
       input.addEventListener('input', function () {
         if (input === icon.input && input.value !== input._displayValue) {
           input._iconValue = input.value;
@@ -550,7 +772,7 @@
   }
 
   function switchTab(name) {
-    currentTab = name === 'quick' ? 'quick' : 'agents';
+    currentTab = name === 'quick' ? 'quick' : (name === 'log' ? 'log' : 'agents');
     Array.prototype.forEach.call(document.querySelectorAll('.tab'), function (tab) {
       var active = tab.getAttribute('data-tab') === currentTab;
       tab.classList.toggle('active', active);
@@ -558,7 +780,11 @@
     });
     document.getElementById('pane-agents').classList.toggle('active', currentTab === 'agents');
     document.getElementById('pane-quick').classList.toggle('active', currentTab === 'quick');
-    addEl.textContent = currentTab === 'agents' ? '＋ 添加智能体' : '＋ 添加快捷指令';
+    document.getElementById('pane-log').classList.toggle('active', currentTab === 'log');
+    addEl.style.display = currentTab === 'log' ? 'none' : '';
+    if (currentTab !== 'log') {
+      addEl.textContent = currentTab === 'agents' ? '＋ 添加智能体' : '＋ 添加快捷指令';
+    }
   }
 
   // 保存前校验：名称和内容都空的卡片会被丢掉，只填一半的卡片报错并定位过去。
@@ -574,37 +800,35 @@
           message: '第 ' + (i + 1) + ' 个智能体的名称和命令都要填，空的卡片可以删掉。'
         };
       }
-      var pattern = (agent.notify_pattern || '').trim();
-      if (pattern) {
-        if (pattern.length > 200 || /[\r\n]/.test(pattern)) {
+      var patternText = String(agent.notify_pattern || '');
+      var patternLines = patternText.split(/\r?\n/).map(function (line) { return line.trim(); }).filter(Boolean);
+      if (patternText.length > 2000) {
+        return {
+          tab: 'agents', index: i,
+          message: '第 ' + (i + 1) + ' 个智能体的触发消息通知关键字不能超过 2000 个字符。'
+        };
+      }
+      for (var p = 0; p < patternLines.length; p++) {
+        if (patternLines[p].length > 200) {
           return {
             tab: 'agents', index: i,
-            message: '第 ' + (i + 1) + ' 个智能体的完成通知匹配不能超过 200 个字符，也不能包含换行。'
-          };
-        }
-        try {
-          new RegExp('^(?:' + pattern + ')');
-        } catch (error) {
-          return {
-            tab: 'agents', index: i,
-            message: '第 ' + (i + 1) + ' 个智能体的完成通知匹配不是合法的正则表达式。'
+            message: '第 ' + (i + 1) + ' 个智能体的触发消息通知关键字每行不能超过 200 个字符。'
           };
         }
       }
-      var actionPattern = (agent.action_pattern || '').trim();
-      if (actionPattern) {
-        if (actionPattern.length > 200 || /[\r\n]/.test(actionPattern)) {
+      var actionText = String(agent.action_pattern || '');
+      var actionLines = actionText.split(/\r?\n/).map(function (line) { return line.trim(); }).filter(Boolean);
+      if (actionText.length > 2000) {
+        return {
+          tab: 'agents', index: i,
+          message: '第 ' + (i + 1) + ' 个智能体的需要用户操作关键字不能超过 2000 个字符。'
+        };
+      }
+      for (var q = 0; q < actionLines.length; q++) {
+        if (actionLines[q].length > 200) {
           return {
             tab: 'agents', index: i,
-            message: '第 ' + (i + 1) + ' 个智能体需要操作匹配不能超过 200 个字符，也不能包含换行。'
-          };
-        }
-        try {
-          new RegExp('^(?:' + actionPattern + ')');
-        } catch (error) {
-          return {
-            tab: 'agents', index: i,
-            message: '第 ' + (i + 1) + ' 个智能体的需要操作匹配不是合法的正则表达式。'
+            message: '第 ' + (i + 1) + ' 个智能体的需要用户操作关键字每行不能超过 200 个字符。'
           };
         }
       }
@@ -653,7 +877,13 @@
       markInvalid(problem.tab, problem.index);
       return;
     }
-    post({ op: 'save', agents: agents, quick: quick });
+    post({
+      op: 'save',
+      agents: agents,
+      quick: quick,
+      scrollback: Number(scrollbackEl.value),
+      diagnostic_log: diagnosticEl.checked
+    });
     setStatus('正在保存…', '');
   });
 
@@ -699,10 +929,14 @@
         }) : [];
         render();
         renderQuick();
+        fillScrollback(message);
+        fillDiagnostic(message);
         if (message.status) setStatus(message.status, 'ok');
         else if (!message.status) setStatus('', '');
       } else if (message.op === 'error') {
         setStatus(message.message || '保存失败。', 'error');
+      } else if (message.op === 'notice') {
+        setStatus(message.status || '', message.tone || 'ok');
       }
     });
   }

@@ -26,6 +26,11 @@ const RECENT: &str = "agents-recent";
 const AGENTS_KEY: &str = "agents";
 /// 快捷指令是全局配置（不按项目拆分）：所有终端页面共用同一份，顺序由拖动排定。
 const QUICK_KEY: &str = "quick-commands";
+/// 终端回滚行数（下次打开终端页面时生效）。
+const SCROLLBACK_KEY: &str = "terminal:scrollback";
+const DEFAULT_SCROLLBACK: u32 = 5_000;
+/// 诊断日志开关：默认只记录失败类别，开启后额外记录详细链路日志。
+const DIAGNOSTIC_LOG_KEY: &str = "terminal:diagnostic-log";
 /// 快捷指令浮层拖到哪儿，所有终端页面共用同一个位置。
 const QUICK_POSITION_KEY: &str = "quick-position";
 /// 每个会话的命令历史（存用户发过的命令文本，终端关闭重开后恢复）。
@@ -73,8 +78,16 @@ const BROKER_SCRIPT: &str = include_str!("../web/pty-broker.py");
 const NEW_TITLE: &str = "新会话";
 /// 每个会话对应一个主体区域 Web Tab；页面内部只持有这一个 PTY。
 const WEB_TAB_ID: &str = "agent-terminal";
-/// 监听运行中终端的定时器 id。
-const WATCH_TIMER: &str = "watch";
+/// 监听运行中终端的定时器 id 前缀；实际 id 为 `watch:<项目桶>`，各项目互不干扰。
+const WATCH_TIMER_PREFIX: &str = "watch:";
+/// 缺少 SID 的运行会话：首次约 1 秒，未命中按 2、4、8、15 秒退避。
+const ID_BACKOFF_MS: [u64; 5] = [1_000, 2_000, 4_000, 8_000, 15_000];
+/// 已绑定 SID 的标题检查：初始 4 秒，连续无变化后逐步放宽到 15 秒。
+const TITLE_INTERVALS_MS: [u64; 3] = [4_000, 8_000, 15_000];
+/// 刚改名的会话短暂跳过旧标题文件回读，避免旧值把新标题覆盖回去。
+const RENAME_GRACE_MS: u64 = 5_000;
+/// 手动刷新连续点击的合并窗口。
+const REFRESH_MERGE_MS: u64 = 400;
 /// 等 Web Tab / 选择对话框完成切换后，再次激活终端标签，确保宿主键盘焦点落到终端。
 const FOCUS_TIMER: &str = "focus-terminal";
 /// 探测运行中会话的 Web Tab 是否仍然存活。
@@ -116,7 +129,9 @@ fn profile_for(program: &str) -> Option<AgentProfile> {
             title_command: Some(CODEBUDDY_TITLE),
         }),
         "codex" => Some(AgentProfile {
-            id_command: "for f in $(ls -t ~/.codex/sessions/*/*/*/rollout-*.jsonl 2>/dev/null); do echo \"$(stat -f %m \"$f\" 2>/dev/null || stat -c %Y \"$f\") $(echo \"$f\" | sed -E 's/.*-([0-9a-f-]{36})\\.jsonl$/\\1/')\"; done",
+            // Codex 会话目录跨项目共享：先按日期范围缩小候选，再读取会话元数据里的 cwd 校验归属。
+            // 无法确认归属时不输出候选，保留未绑定状态走恢复确认流程。
+            id_command: "d0=$(date -v-1d +%Y/%m/%d 2>/dev/null || date -d yesterday +%Y/%m/%d 2>/dev/null); d1=$(date +%Y/%m/%d); d2=$(date -v+1d +%Y/%m/%d 2>/dev/null || date -d tomorrow +%Y/%m/%d 2>/dev/null); root={root}; root=${root%/}; for f in $(ls -t ~/.codex/sessions/$d0/rollout-*.jsonl ~/.codex/sessions/$d1/rollout-*.jsonl ~/.codex/sessions/$d2/rollout-*.jsonl 2>/dev/null); do cwd=$(sed -n '1s/.*\"cwd\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' \"$f\" | head -1); [ \"${cwd%/}\" = \"$root\" ] || continue; echo \"$(stat -f %m \"$f\" 2>/dev/null || stat -c %Y \"$f\") $(echo \"$f\" | sed -E 's/.*-([0-9a-f-]{36})\\.jsonl$/\\1/')\"; done",
             resume_args: "resume {id}",
             title_command: None,
         }),
@@ -148,10 +163,10 @@ struct Agent {
     /// 插件包内的相对 SVG 路径，或上传后保存的 PNG 数据 URI。
     #[serde(default)]
     icon: String,
-    /// 自定义任务完成通知匹配（正则，从状态行开头匹配，多个模式用 | 分隔）。
+    /// 触发消息通知的关键字（每行一个关键字，任意一行在终端输出里出现就立即通知）。
     #[serde(default)]
     notify_pattern: String,
-    /// 自定义「需要用户操作」提示匹配（授权/确认/等待输入）。
+    /// 需要用户操作的关键字（每行一个关键字，任意一行命中就标为需要操作并通知）。
     #[serde(default)]
     action_pattern: String,
 }
@@ -175,6 +190,43 @@ struct QuickCommand {
 /// 老配置里没有这个字段时按「启用」处理。
 fn default_enabled() -> bool {
     true
+}
+
+/// 老标签参数里没有回滚行数时使用默认值。
+fn default_scrollback() -> u32 {
+    DEFAULT_SCROLLBACK
+}
+
+/// 只接受设置页提供的三档回滚行数。
+fn parse_scrollback(value: &Value) -> Option<u32> {
+    match value.as_u64()? {
+        n @ (1_000 | 2_000 | 5_000) => Some(n as u32),
+        _ => None,
+    }
+}
+
+fn load_scrollback() -> u32 {
+    host::storage::get(SCROLLBACK_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .filter(|rows| matches!(rows, 1_000 | 2_000 | 5_000))
+        .unwrap_or(DEFAULT_SCROLLBACK)
+}
+
+fn save_scrollback(rows: u32) -> Result<(), Error> {
+    host::storage::set(SCROLLBACK_KEY, &rows.to_string())
+}
+
+fn diagnostic_log_enabled() -> bool {
+    host::storage::get(DIAGNOSTIC_LOG_KEY)
+        .ok()
+        .flatten()
+        .is_some_and(|raw| raw.trim() == "true")
+}
+
+fn save_diagnostic_log(enabled: bool) -> Result<(), Error> {
+    host::storage::set(DIAGNOSTIC_LOG_KEY, if enabled { "true" } else { "false" })
 }
 
 /// 快捷指令浮层的位置：相对终端页面左上角的 CSS 像素。
@@ -206,12 +258,18 @@ struct TerminalTabParams {
     /// 透明 PTY 代理脚本路径。
     #[serde(default)]
     broker_script: String,
-    /// 这个智能体的任务完成状态行匹配正则；为空时终端页使用默认匹配。
+    /// 这个智能体的通知关键字（每行一个）；为空时终端页使用默认关键字。
     #[serde(default)]
     notify_pattern: String,
-    /// 这个智能体的需要用户操作提示匹配正则；为空时终端页使用默认匹配。
+    /// 这个智能体的需要用户操作关键字（每行一个）；为空时终端页使用默认关键字。
     #[serde(default)]
     action_pattern: String,
+    /// 终端回滚行数；下次打开终端页面时生效。
+    #[serde(default = "default_scrollback")]
+    scrollback: u32,
+    /// 是否输出详细诊断日志。
+    #[serde(default)]
+    diagnostic_log: bool,
 }
 
 /// 面板里的一条会话，按项目存储。
@@ -257,15 +315,54 @@ struct Session {
     sid: String,
 }
 
+/// 单个项目桶的标题同步调度状态。
+#[derive(Default)]
+struct WatchState {
+    /// 已成功安排的宿主定时器绝对到期时间（毫秒）。
+    scheduled_due: Option<u64>,
+    /// 下一次探测 SID 的到期时间。
+    id_due: Option<u64>,
+    /// 下一次读取标题的到期时间。
+    title_due: Option<u64>,
+    /// 当前 SID 探测退避档位。
+    id_step: usize,
+    /// 当前标题检查间隔档位。
+    title_step: usize,
+}
+
 #[derive(Default)]
 pub struct AgentPanel {
-    last_sync_ms: u64,
+    /// 手动刷新合并时间戳。
+    last_refresh_ms: u64,
+    /// 各项目桶的标题同步调度。
+    watch: std::collections::HashMap<String, WatchState>,
+    /// 刚改名的会话 key -> (新标题, 宽限期截止毫秒)。
+    recent_renames: std::collections::HashMap<String, (String, u64)>,
+    /// 正常通知类事件只在内存计数，不逐条写盘。
+    notify_starts: u64,
+    notify_done: u64,
+    notify_action: u64,
     /// 待延迟聚焦的 Web Tab key；新建/重开会话时写入，定时器触发后清空。
     pending_focus_key: Option<String>,
     /// 正在等待终端 pong 的会话 key；收到回应就不重启，超时才按停止会话恢复。
     pending_probe_key: Option<String>,
-    /// 等待延迟清理的代理会话：`(会话 key, 标签关闭时刻)`。
-    pending_broker_quits: Vec<(String, u64)>,
+    /// 每个会话 key 最近已知的终端页面实例标识（页面启动时生成）。
+    page_instances: std::collections::HashMap<String, String>,
+    /// 等待延迟清理的透明代理会话；宽限期内通过带请求标识的探活确认页面是否仍在。
+    pending_broker_quits: Vec<BrokerQuit>,
+}
+
+/// 标签关闭后等待清理的代理会话状态。
+struct BrokerQuit {
+    key: String,
+    /// 关闭时已知的页面实例；用于判断是否是同一个旧页面。
+    known_instance: Option<String>,
+    /// 下一次检查/发送探活的绝对时间。
+    next_check_ms: u64,
+    /// 当前这一轮探活的唯一请求标识。
+    probe_id: Option<String>,
+    /// 已发送的探活次数（有界复核）。
+    attempts: u32,
 }
 
 impl Plugin for AgentPanel {
@@ -305,14 +402,14 @@ impl Plugin for AgentPanel {
 
     fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
         let mut changed = false;
+        let mut lifecycle = false;
+        let mut handled_watch_timer = false;
+        let mut other_event = false;
         for event in events {
             if let Event::Timer(id) = event {
-                if id == WATCH_TIMER {
-                    let renamed = sync_titles(ctx);
-                    if renamed {
-                        push_sessions(ctx);
-                    }
-                    watch_running_sessions(ctx);
+                if id.starts_with(WATCH_TIMER_PREFIX) {
+                    self.handle_watch_timer(id, ctx);
+                    handled_watch_timer = true;
                 } else if id == BROKER_QUIT_TIMER {
                     self.flush_broker_quits();
                 } else if id == FOCUS_TIMER {
@@ -322,12 +419,14 @@ impl Plugin for AgentPanel {
                 }
                 continue;
             }
+            other_event = true;
             let Event::Other { kind, data } = event else {
                 continue;
             };
             if kind == "tab-closed" {
                 if let Some(key) = json_string_field(data, "key") {
                     changed |= self.note_tab_closed(&key, ctx);
+                    lifecycle = true;
                 }
             } else if kind == "tab-message" {
                 let Some(key) = json_string_field(data, "key") else {
@@ -338,7 +437,10 @@ impl Plugin for AgentPanel {
                 };
                 if let Ok(message) = serde_json::from_str::<Value>(&text) {
                     match message["op"].as_str() {
-                        Some("session-exit") => changed |= mark_session_stopped(ctx, &key),
+                        Some("session-exit") => {
+                            changed |= mark_session_stopped(ctx, &key);
+                            lifecycle = true;
+                        }
                         Some("global-search") => open_global_search(&key),
                         Some("search-everywhere") => open_search_everywhere(&key),
                         Some("recent-sessions") => {
@@ -357,8 +459,16 @@ impl Plugin for AgentPanel {
                                 let _ = self.rename_by_key(&key, title, ctx);
                             }
                         }
-                        Some("task-done") => notify_task_done(&key, &message, ctx),
-                        Some("needs-action") => notify_needs_action(&key, &message, ctx),
+                        Some("task-done") => {
+                            self.notify_done += 1;
+                            notify_task_done(&key, &message, ctx);
+                            flush_panel_debug_log();
+                        }
+                        Some("needs-action") => {
+                            self.notify_action += 1;
+                            notify_needs_action(&key, &message, ctx);
+                            flush_panel_debug_log();
+                        }
                         _ => {}
                     }
                 }
@@ -367,7 +477,10 @@ impl Plugin for AgentPanel {
         if changed {
             push_sessions(ctx);
         }
-        watch_running_sessions(ctx);
+        // 纯 watch 定时事件已在 handle_watch_timer 中按当前快照安排下一轮，不再重复读取。
+        if !handled_watch_timer || other_event || lifecycle {
+            self.schedule_watch(ctx, lifecycle);
+        }
     }
 }
 
@@ -498,15 +611,205 @@ fn json_string_field(data: &str, field: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// 兼容 Web Tab 模式：没有原生 terminal key 可探活，运行状态由页面事件维护。
-fn reconcile_sessions(_ctx: &Invocation) -> bool {
-    false
+/// 判断当前项目快照还有哪些标题同步工作要做：缺少 SID 的探测、已绑定 SID 的标题读取。
+fn sync_work(sessions: &[Session]) -> (bool, bool) {
+    let (mut need_id, mut need_title) = (false, false);
+    for session in sessions.iter().filter(|session| session.running) {
+        let Some(profile) = profile_for(&session.command) else {
+            continue;
+        };
+        need_id |= session.sid.is_empty();
+        need_title |= !session.sid.is_empty() && profile.title_command.is_some();
+    }
+    (need_id, need_title)
 }
 
-/// 有运行中的会话就低频同步标题；PTY 的存活由 Web Tab 事件维护。
-fn watch_running_sessions(ctx: &Invocation) {
-    if load_sessions(ctx).iter().any(|session| session.running) {
-        let _ = host::schedule(WATCH_TIMER, 4_000);
+/// 每个项目桶独立的定时器 id，避免一个项目的调度影响另一个项目。
+fn watch_timer_id(root: Option<&str>) -> String {
+    format!("{WATCH_TIMER_PREFIX}{}", bucket_key(root))
+}
+
+/// 安排宿主定时器；已有更早且未到期的安排时不重复推迟。
+fn arm_watch_state(
+    state: &mut WatchState,
+    timer_id: &str,
+    due: u64,
+    now: u64,
+) -> Result<(), Error> {
+    if state
+        .scheduled_due
+        .is_some_and(|old| old > now && old <= due)
+    {
+        return Ok(());
+    }
+    let delay = due.saturating_sub(now).clamp(250, 86_400_000) as u32;
+    host::schedule(timer_id, delay)?;
+    state.scheduled_due = Some(now.saturating_add(u64::from(delay)));
+    Ok(())
+}
+
+impl AgentPanel {
+    /// 按当前项目会话快照重新计算调度；`reset` 用于新建、恢复、重新附着等生命周期事件。
+    fn schedule_watch(&mut self, ctx: &Invocation, reset: bool) {
+        let root = project_root(ctx);
+        let sessions = load_sessions(ctx);
+        let timer_id = watch_timer_id(root.as_deref());
+        self.schedule_watch_for(&timer_id, &sessions, reset);
+    }
+
+    fn schedule_watch_for(&mut self, timer_id: &str, sessions: &[Session], reset: bool) {
+        let now = now_ms();
+        let (need_id, need_title) = sync_work(sessions);
+        if !need_id && !need_title {
+            self.watch.remove(timer_id);
+            let _ = host::cancel_schedule(timer_id);
+            return;
+        }
+        if reset {
+            let _ = host::cancel_schedule(timer_id);
+            self.watch.remove(timer_id);
+        }
+        let state = self.watch.entry(timer_id.to_owned()).or_default();
+        if reset {
+            state.scheduled_due = None;
+            state.id_due = None;
+            state.title_due = None;
+            state.id_step = 0;
+            state.title_step = 0;
+        }
+        if need_id {
+            if state.id_due.is_none() {
+                state.id_step = 0;
+                state.id_due = Some(now.saturating_add(ID_BACKOFF_MS[0]));
+            }
+        } else {
+            state.id_due = None;
+            state.id_step = 0;
+        }
+        if need_title {
+            if state.title_due.is_none() {
+                state.title_step = 0;
+                state.title_due = Some(now.saturating_add(TITLE_INTERVALS_MS[0]));
+            }
+        } else {
+            state.title_due = None;
+            state.title_step = 0;
+        }
+        let Some(due) = state.id_due.into_iter().chain(state.title_due).min() else {
+            return;
+        };
+        if let Err(error) = arm_watch_state(state, timer_id, due, now) {
+            state.scheduled_due = None;
+            append_panel_log(&format!("watch schedule failed id={timer_id}: {error}"));
+        }
+    }
+
+    fn handle_watch_timer(&mut self, timer_id: &str, ctx: &Invocation) {
+        let root = project_root(ctx);
+        let current_id = watch_timer_id(root.as_deref());
+        if timer_id != current_id {
+            self.watch.remove(timer_id);
+            return;
+        }
+        let now = now_ms();
+        self.recent_renames
+            .retain(|_, (_, until)| *until > now);
+        let (run_id, run_title) = {
+            let state = self.watch.entry(timer_id.to_owned()).or_default();
+            state.scheduled_due = None;
+            (
+                state.id_due.is_some_and(|due| due <= now),
+                state.title_due.is_some_and(|due| due <= now),
+            )
+        };
+        if !run_id && !run_title {
+            let sessions = load_sessions(ctx);
+            self.schedule_watch_for(timer_id, &sessions, false);
+            return;
+        }
+        let mut sessions = load_sessions(ctx);
+        let result = sync_sessions(
+            ctx,
+            root.as_deref(),
+            &mut sessions,
+            run_id,
+            run_title,
+            &mut self.recent_renames,
+            now,
+        );
+        if result.title_changed {
+            push_sessions_from(ctx, &sessions);
+        }
+        let (need_id, need_title) = sync_work(&sessions);
+        let state = self.watch.entry(timer_id.to_owned()).or_default();
+        if run_id {
+            if need_id {
+                state.id_step = (state.id_step + 1).min(ID_BACKOFF_MS.len() - 1);
+                state.id_due = Some(now.saturating_add(ID_BACKOFF_MS[state.id_step]));
+            } else {
+                state.id_due = None;
+                state.id_step = 0;
+            }
+        } else if !need_id {
+            state.id_due = None;
+            state.id_step = 0;
+        }
+        if run_title {
+            if need_title {
+                if result.title_changed {
+                    state.title_step = 0;
+                } else {
+                    state.title_step = (state.title_step + 1).min(TITLE_INTERVALS_MS.len() - 1);
+                }
+                state.title_due = Some(now.saturating_add(TITLE_INTERVALS_MS[state.title_step]));
+            } else {
+                state.title_due = None;
+                state.title_step = 0;
+            }
+        } else if !need_title {
+            state.title_due = None;
+            state.title_step = 0;
+        }
+        if need_id && state.id_due.is_none() {
+            state.id_step = 0;
+            state.id_due = Some(now.saturating_add(ID_BACKOFF_MS[0]));
+        }
+        if need_title && state.title_due.is_none() {
+            state.title_step = 0;
+            state.title_due = Some(now.saturating_add(TITLE_INTERVALS_MS[0]));
+        }
+        let Some(due) = state.id_due.into_iter().chain(state.title_due).min() else {
+            self.watch.remove(timer_id);
+            return;
+        };
+        if let Err(error) = arm_watch_state(state, timer_id, due, now) {
+            state.scheduled_due = None;
+            append_panel_log(&format!("watch schedule failed id={timer_id}: {error}"));
+        }
+        flush_panel_debug_log();
+    }
+
+    /// 手动刷新：主动核对一次并推送最新快照，连续点击在短时间内合并。
+    fn refresh_sessions(&mut self, ctx: &Invocation) {
+        let now = now_ms();
+        if now.saturating_sub(self.last_refresh_ms) < REFRESH_MERGE_MS {
+            return;
+        }
+        self.last_refresh_ms = now;
+        let root = project_root(ctx);
+        let mut sessions = load_sessions(ctx);
+        let _ = sync_sessions(
+            ctx,
+            root.as_deref(),
+            &mut sessions,
+            true,
+            true,
+            &mut self.recent_renames,
+            now,
+        );
+        push_sessions_from(ctx, &sessions);
+        let timer_id = watch_timer_id(root.as_deref());
+        self.schedule_watch_for(&timer_id, &sessions, true);
     }
 }
 
@@ -524,11 +827,12 @@ impl Views for AgentPanel {
         if view != VIEW {
             return Err(Error::NotFound(view.into()));
         }
-        // 打开面板时先核对一次：终端已经不在的会话不该还显示“运行中”。
-        reconcile_sessions(ctx);
-        sync_titles(ctx);
-        let data = panel_data(ctx);
+        // 先从会话快照生成 HTML；首屏不再同步执行标题读取，只安排后续检查。
+        let sessions = load_sessions(ctx);
+        let data = panel_data_from(ctx, &sessions);
         let html = PANEL_HTML.replace(DATA_SLOT, &script_json(&data.to_string()));
+        let timer_id = watch_timer_id(project_root(ctx).as_deref());
+        self.schedule_watch_for(&timer_id, &sessions, false);
         Ok(View::new(Body::Html(html))
             .button(Button::new("configure", "配置智能体").icon("settings"))
             .button(Button::new("recent", "最近会话").icon("history"))
@@ -543,7 +847,7 @@ impl Views for AgentPanel {
                 ViewEvent::Button(button) if button == "configure" => host::reveal_view(DIALOG),
                 ViewEvent::Button(button) if button == "recent" => self.open_recent(ctx),
                 ViewEvent::Button(button) if button == "refresh" => {
-                    push_sessions(ctx);
+                    self.refresh_sessions(ctx);
                     Ok(())
                 }
                 ViewEvent::Button(button) if button == "select-all" => {
@@ -562,14 +866,16 @@ impl Views for AgentPanel {
                     // 透明代理会话延迟清理；若页面很快重新附着（探活重开或拖动），则保留原进程。
                     let _ = self.note_tab_closed(&key, ctx);
                     push_sessions(ctx);
-                    watch_running_sessions(ctx);
+                    self.schedule_watch(ctx, true);
                     return Ok(());
                 }
                 if let Some(message) = event.tab_message() {
                     if let Ok(value) = serde_json::from_str::<Value>(&message.text) {
                         match value["op"].as_str() {
                             Some("terminal-bootstrap") => {
-                                self.broker_seen(&message.key, ctx);
+                                let instance = value["instance"].as_str();
+                                self.broker_seen(&message.key, instance, ctx);
+                                self.cancel_broker_quit_on_bootstrap(&message.key, instance);
                                 let fallback_program =
                                     value["program"].as_str().unwrap_or_default();
                                 let fallback_args = value["args"]
@@ -588,26 +894,29 @@ impl Views for AgentPanel {
                                     fallback_args,
                                     ctx,
                                 );
+                                self.schedule_watch(ctx, true);
                             }
                             Some("session-exit") => {
                                 if mark_session_stopped(ctx, &message.key) {
                                     push_sessions(ctx);
-                                    watch_running_sessions(ctx);
                                 }
+                                self.schedule_watch(ctx, true);
+                                flush_panel_debug_log();
                             }
                             // 运行中的页面回应探活：确认终端还活着，不走恢复/--resume。
                             Some("terminal-pong") | Some("terminal-ready") => {
-                                self.broker_seen(&message.key, ctx);
+                                self.broker_seen(&message.key, value["instance"].as_str(), ctx);
+                                if let Some(probe) = value["probe"].as_str() {
+                                    self.confirm_broker_alive(&message.key, probe);
+                                }
                                 if self.pending_probe_key.as_deref() == Some(message.key.as_str()) {
                                     self.pending_probe_key = None;
                                     host::cancel_schedule(PROBE_TIMER);
                                 }
+                                self.schedule_watch(ctx, false);
                             }
-                            // 终端页面自己的诊断行：写进 broker.log，代理链路出问题时
-                            // 页面没有控制台，只能靠这份日志定位断在哪一步。
-                            Some("terminal-log") => {
-                                append_broker_log(value["text"].as_str().unwrap_or_default())
-                            }
+                            // 终端页面自己的诊断行：默认只记录失败类别，详细链路日志由开关控制。
+                            Some("terminal-log") => handle_terminal_log(&value),
                             Some("rename") => {
                                 if let Some(title) = value["title"].as_str() {
                                     self.rename_by_key(&message.key, title, ctx)?;
@@ -631,6 +940,13 @@ impl Views for AgentPanel {
                                     run_ide_command(&message.key, command, "IDE 功能");
                                 }
                             }
+                            // 只有终端确认提交后才恢复运行。原始 PTY 输入还包括导航和自动应答。
+                            Some("session-input") => {
+                                self.notify_starts += 1;
+                                if mark_session_task_running(ctx, &message.key) {
+                                    push_sessions(ctx);
+                                }
+                            }
                             // 终端页面打开或重新获得焦点时，拉一次最新的快捷指令。
                             Some("quick-load") => {
                                 let payload = quick_commands_message();
@@ -639,7 +955,13 @@ impl Views for AgentPanel {
                             // 终端页面拖动排序：按页面给出的顺序保存，再广播给所有终端。
                             Some("quick-reorder") => {
                                 let ids = string_list(&value["ids"]);
-                                reorder_quick_commands(&ids)?;
+                                if let Err(error) = reorder_quick_commands(&ids) {
+                                    // 保存失败：先把当前已保存顺序回传给发起页，再上报错误。
+                                    let payload = quick_commands_message();
+                                    let _ = host::post_tab_message(WEB_TAB_ID, &message.key, &payload);
+                                    append_panel_log(&format!("quick reorder failed: {error}"));
+                                    return Err(error);
+                                }
                                 push_quick_commands(ctx);
                             }
                             // 拖动浮层本身：记住位置，下次打开终端停在同一处。
@@ -671,20 +993,26 @@ impl Views for AgentPanel {
                                     &reply.to_string(),
                                 );
                             }
-                            // 用户执行一条命令后追加进这个会话的历史；同时把已完成的会话重新标成运行中。
+                            // 新页面单独报告提交，只有旧页面仍通过追加历史恢复运行。
                             Some("history-append") => {
                                 if let Some(text) = value["text"].as_str() {
                                     append_history(&message.key, text)?;
                                 }
-                                if mark_session_task_running(ctx, &message.key) {
+                                if value["managed"] != true && mark_session_task_running(ctx, &message.key) {
                                     push_sessions(ctx);
                                 }
                             }
                             // 终端里出现任务完成标识（如 Completed in 13min18s）：通知用户。
-                            Some("task-done") => notify_task_done(&message.key, &value, ctx),
+                            Some("task-done") => {
+                                self.notify_done += 1;
+                                notify_task_done(&message.key, &value, ctx);
+                                flush_panel_debug_log();
+                            }
                             // 智能体停下来等待用户确认/输入：通知用户回来操作。
                             Some("needs-action") => {
-                                notify_needs_action(&message.key, &value, ctx)
+                                self.notify_action += 1;
+                                notify_needs_action(&message.key, &value, ctx);
+                                flush_panel_debug_log();
                             }
                             // 粘贴图片：落盘后把路径回给终端页面，由它输入到 PTY。
                             Some("paste-image") => {
@@ -844,6 +1172,8 @@ impl AgentPanel {
             "broker_script": broker_script_file().unwrap_or_default(),
             "notify_pattern": notify_pattern,
             "action_pattern": action_pattern,
+            "scrollback": load_scrollback(),
+            "diagnostic_log": diagnostic_log_enabled(),
         });
         let _ = host::post_tab_message(WEB_TAB_ID, key, &reply.to_string());
     }
@@ -915,6 +1245,8 @@ impl AgentPanel {
         let args = parse_args(&agent.args);
         let id = new_id();
         let key = format!("agent-{id}");
+        // 新会话可能因插件重载复用同一个短 key，不能继承旧会话的通知去重记录。
+        clear_completions(&key);
         let op = open_agent_terminal(
             &key,
             NEW_TITLE,
@@ -948,7 +1280,7 @@ impl AgentPanel {
         });
         save_sessions(ctx, &sessions)?;
         push_sessions(ctx);
-        watch_running_sessions(ctx);
+        self.schedule_watch(ctx, true);
         Ok(())
     }
 
@@ -1042,6 +1374,7 @@ impl AgentPanel {
             let _ = host::schedule(PROBE_TIMER, PROBE_DELAY_MS);
             let _ = host::post_tab_message(WEB_TAB_ID, &session.key, r#"{"op":"terminal-ping"}"#);
         }
+        let lifecycle_changed = !session.running || session.op != op || fresh_start;
         if !session.running || session.op != op || fresh_start || sid_changed || used_changed {
             if !session.running || session.op != op || fresh_start || sid_changed {
                 sessions[index].task_done = false;
@@ -1051,7 +1384,12 @@ impl AgentPanel {
             sessions[index].op = op;
             save_sessions(ctx, &sessions)?;
             push_sessions(ctx);
-            watch_running_sessions(ctx);
+        }
+        // 仅更新最近使用时间时保留调度档位；SID 变化只重算工作，不推迟已有更早期限。
+        if lifecycle_changed || sid_changed {
+            let root = project_root(ctx);
+            let timer_id = watch_timer_id(root.as_deref());
+            self.schedule_watch_for(&timer_id, &sessions, lifecycle_changed);
         }
         Ok(())
     }
@@ -1086,6 +1424,13 @@ impl AgentPanel {
             return Ok(());
         }
         sessions[index].title = title.clone();
+        let now = now_ms();
+        self.recent_renames
+            .retain(|_, (_, until)| *until > now);
+        self.recent_renames.insert(
+            sessions[index].key.clone(),
+            (title.clone(), now.saturating_add(RENAME_GRACE_MS)),
+        );
         let tab_title = session_tab_title(&sessions[index]);
         let _ = host::update_web_tab(
             WEB_TAB_ID,
@@ -1118,49 +1463,140 @@ impl AgentPanel {
         for session in sessions {
             // 透明代理会话在主 PTY 销毁后仍会保留智能体，真正删除/关闭会话时必须显式退出。
             self.cancel_broker_quit(&session.key);
+            self.page_instances.remove(&session.key);
+            self.recent_renames.remove(&session.key);
             quit_broker_session(&session.key);
             // 先让终端页面主动 pty-kill 结束进程，再关闭 Web Tab 释放页面内存。
             let _ = host::post_tab_message(WEB_TAB_ID, &session.key, r#"{"op":"shutdown"}"#);
             let _ = host::close_web_tab(WEB_TAB_ID, &session.key);
         }
+        flush_panel_debug_log();
     }
 
     /// 宿主确认 Web Tab 被关闭：标记会话停止，并延迟清理透明代理会话。
     fn note_tab_closed(&mut self, key: &str, ctx: &Invocation) -> bool {
         self.schedule_broker_quit(key);
+        flush_panel_debug_log();
         mark_session_stopped(ctx, key)
     }
 
-    /// 记录某个会话的终端页面最近还活着；另一个窗口/分屏里的页面附着时也会更新它。
-    fn broker_seen(&mut self, key: &str, ctx: &Invocation) {
-        let _ = host::storage::set(&broker_seen_key(key), &now_ms().to_string());
-        self.cancel_broker_quit(key);
+    /// 记录某个会话的终端页面实例与存活状态；另一个窗口/分屏里的页面附着时也会更新它。
+    fn broker_seen(&mut self, key: &str, instance: Option<&str>, ctx: &Invocation) {
+        if let Some(instance) = instance.map(str::trim).filter(|value| !value.is_empty()) {
+            self.page_instances
+                .insert(key.to_owned(), instance.to_owned());
+        }
         let _ = mark_session_running(ctx, key);
     }
 
+    /// 启动握手来自新页面（实例不同或旧页面无实例标识）时，说明已有页面重新接管。
+    fn cancel_broker_quit_on_bootstrap(&mut self, key: &str, instance: Option<&str>) {
+        let Some(instance) = instance.map(str::trim).filter(|value| !value.is_empty()) else {
+            self.cancel_broker_quit(key);
+            return;
+        };
+        let reattached = self
+            .pending_broker_quits
+            .iter()
+            .any(|item| item.key == key && item.known_instance.as_deref() != Some(instance));
+        if reattached {
+            self.cancel_broker_quit(key);
+        }
+    }
+
+    /// 只有对本次清理探活请求的有效回应才取消清理。
+    fn confirm_broker_alive(&mut self, key: &str, probe: &str) -> bool {
+        let mut matched = false;
+        self.pending_broker_quits.retain(|item| {
+            let hit = item.key == key && item.probe_id.as_deref() == Some(probe);
+            matched |= hit;
+            !hit
+        });
+        if matched {
+            self.reschedule_broker_timer();
+        }
+        matched
+    }
+
     fn cancel_broker_quit(&mut self, key: &str) {
-        self.pending_broker_quits.retain(|(item, _)| item != key);
+        self.pending_broker_quits
+            .retain(|item| item.key != key);
+        self.reschedule_broker_timer();
+    }
+
+    fn reschedule_broker_timer(&self) {
+        if let Some(next) = self
+            .pending_broker_quits
+            .iter()
+            .map(|item| item.next_check_ms)
+            .min()
+        {
+            let delay = next
+                .saturating_sub(now_ms())
+                .clamp(250, 86_400_000) as u32;
+            let _ = host::schedule(BROKER_QUIT_TIMER, delay);
+        } else {
+            let _ = host::cancel_schedule(BROKER_QUIT_TIMER);
+        }
     }
 
     fn schedule_broker_quit(&mut self, key: &str) {
-        self.cancel_broker_quit(key);
-        self.pending_broker_quits.push((key.to_owned(), now_ms()));
-        let _ = host::schedule(BROKER_QUIT_TIMER, BROKER_QUIT_DELAY_MS);
+        let now = now_ms();
+        let known_instance = self.page_instances.get(key).cloned();
+        self.pending_broker_quits
+            .retain(|item| item.key != key);
+        self.pending_broker_quits.push(BrokerQuit {
+            key: key.to_owned(),
+            known_instance,
+            next_check_ms: now.saturating_add(u64::from(BROKER_QUIT_DELAY_MS)),
+            probe_id: None,
+            attempts: 0,
+        });
+        self.reschedule_broker_timer();
     }
 
-    /// 延迟到期：若关闭前后有终端页面重新附着，则不结束代理里的智能体。
+    /// 宽限期到期后向同 key 页面发送带唯一标识的探活；无回应时做有界复核，仍无人接管才结束代理。
     fn flush_broker_quits(&mut self) {
-        for (key, closed_ms) in std::mem::take(&mut self.pending_broker_quits) {
-            let seen = host::storage::get(&broker_seen_key(&key))
-                .ok()
-                .flatten()
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(0);
-            if seen.saturating_add(1_500) >= closed_ms {
+        let now = now_ms();
+        let earliest = self
+            .pending_broker_quits
+            .iter()
+            .map(|item| item.next_check_ms)
+            .min()
+            .unwrap_or(0);
+        let mut kept = Vec::new();
+        for mut item in std::mem::take(&mut self.pending_broker_quits) {
+            if now < item.next_check_ms && item.next_check_ms != earliest {
+                kept.push(item);
                 continue;
             }
-            quit_broker_session(&key);
+            let has_page = self.page_instances.contains_key(&item.key) || item.known_instance.is_some();
+            if !has_page {
+                self.page_instances.remove(&item.key);
+                quit_broker_session(&item.key);
+                continue;
+            }
+            if item.attempts < BROKER_MAX_PROBES {
+                let probe = format!("probe-{}", new_id());
+                let message = json!({ "op": "terminal-ping", "probe": probe }).to_string();
+                if host::post_tab_message(WEB_TAB_ID, &item.key, &message).is_err() {
+                    append_panel_debug(&format!(
+                        "broker probe delivery failed key={} attempt={}",
+                        item.key,
+                        item.attempts + 1
+                    ));
+                }
+                item.probe_id = Some(probe);
+                item.attempts += 1;
+                item.next_check_ms = now.saturating_add(u64::from(BROKER_RECHECK_MS));
+                kept.push(item);
+            } else {
+                self.page_instances.remove(&item.key);
+                quit_broker_session(&item.key);
+            }
         }
+        self.pending_broker_quits = kept;
+        self.reschedule_broker_timer();
     }
 
     /// 批量关闭选中的会话：确认一次，逐个终止终端并删除记录。
@@ -1198,6 +1634,7 @@ impl AgentPanel {
             .collect();
         save_sessions(ctx, &kept)?;
         push_sessions(ctx);
+        self.schedule_watch(ctx, true);
         Ok(())
     }
 
@@ -1227,6 +1664,7 @@ impl AgentPanel {
         }
         save_sessions(ctx, &[])?;
         push_sessions(ctx);
+        self.schedule_watch(ctx, true);
         Ok(())
     }
 
@@ -1259,6 +1697,7 @@ impl AgentPanel {
         sessions.remove(index);
         save_sessions(ctx, &sessions)?;
         push_sessions(ctx);
+        self.schedule_watch(ctx, true);
         Ok(())
     }
 
@@ -1288,19 +1727,8 @@ impl AgentPanel {
                 self.rename_session(id, title, ctx, true)
             }
             "sync" => {
-                // 面板定时来核对：终端是否还活着、终端里是否 /rename 过。
-                // 限流：两次同步至少隔 400ms，避免堆积起来让后面的确认框排很久。
-                let now = now_ms();
-                if now.saturating_sub(self.last_sync_ms) < 400 {
-                    return Ok(());
-                }
-                self.last_sync_ms = now;
-                let stopped = reconcile_sessions(ctx);
-                let renamed = sync_titles(ctx);
-                if stopped || renamed {
-                    push_sessions(ctx);
-                }
-                watch_running_sessions(ctx);
+                // 兼容旧面板页面的周期性 sync 请求：只确保调度已存在，不在这里执行 Shell。
+                self.schedule_watch(ctx, false);
                 Ok(())
             }
             "new" => self.pick_agent(ctx),
@@ -1316,10 +1744,18 @@ impl AgentPanel {
         };
         match message["op"].as_str().unwrap_or_default() {
             "load" => post_dialog_state(""),
+            "clear-logs" => match clear_panel_logs() {
+                Ok(()) => host::post_view_message(
+                    DIALOG,
+                    &json!({ "op": "notice", "status": "日志已清除", "tone": "ok" }).to_string(),
+                ),
+                Err(error) => post_dialog_error(&format!("清除日志失败：{error}")),
+            },
             "save" => {
                 let Some(list) = message["agents"].as_array() else {
                     return post_dialog_state("");
                 };
+                let previous_agents = load_agents();
                 let mut agents: Vec<Agent> = Vec::new();
                 for (index, item) in list.iter().enumerate() {
                     let name = item["name"].as_str().unwrap_or_default().trim();
@@ -1343,18 +1779,24 @@ impl AgentPanel {
                             "智能体「{name}」的图标必须是相对 .svg 路径或上传的 PNG 图标。"
                         ));
                     }
-                    if notify_pattern.chars().count() > 200
-                        || notify_pattern.chars().any(|ch| matches!(ch, '\n' | '\r' | '\0'))
+                    if notify_pattern.chars().count() > 2000
+                        || notify_pattern.chars().any(|ch| matches!(ch, '\0'))
+                        || notify_pattern
+                            .lines()
+                            .any(|line| line.trim().chars().count() > 200)
                     {
                         return post_dialog_error(&format!(
-                            "智能体「{name}」的完成通知匹配不能超过 200 个字符，也不能包含换行。"
+                            "智能体「{name}」的触发消息通知关键字每行不能超过 200 个字符，总共不能超过 2000 个字符。"
                         ));
                     }
-                    if action_pattern.chars().count() > 200
-                        || action_pattern.chars().any(|ch| matches!(ch, '\n' | '\r' | '\0'))
+                    if action_pattern.chars().count() > 2000
+                        || action_pattern.chars().any(|ch| matches!(ch, '\0'))
+                        || action_pattern
+                            .lines()
+                            .any(|line| line.trim().chars().count() > 200)
                     {
                         return post_dialog_error(&format!(
-                            "智能体「{name}」的需要操作匹配不能超过 200 个字符，也不能包含换行。"
+                            "智能体「{name}」的需要用户操作关键字每行不能超过 200 个字符，总共不能超过 2000 个字符。"
                         ));
                     }
                     if agents.iter().any(|agent| agent.name == name) {
@@ -1376,42 +1818,66 @@ impl AgentPanel {
                         action_pattern: action_pattern.to_owned(),
                     });
                 }
-                // 快捷指令是后加的：老页面只提交 agents 时保留原来的快捷指令配置。
-                let mut quick_changed = false;
-                if let Some(list) = message.get("quick").and_then(Value::as_array) {
-                    let quick = match parse_quick_commands(list) {
-                        Ok(quick) => quick,
+                // 先校验所有字段再写入：旧页面缺字段时保留原配置，非法值直接回报错误。
+                let new_quick = if let Some(list) = message.get("quick").and_then(Value::as_array) {
+                    match parse_quick_commands(list) {
+                        Ok(quick) => Some(quick),
                         Err(error) => return post_dialog_error(&error),
-                    };
-                    save_quick_commands(&quick)?;
-                    quick_changed = true;
+                    }
+                } else {
+                    None
+                };
+                let scrollback_update = if message.get("scrollback").is_some() {
+                    match parse_scrollback(&message["scrollback"]) {
+                        Some(rows) => Some(rows),
+                        None => return post_dialog_error("终端回滚行数只能是 1000、2000 或 5000。"),
+                    }
+                } else {
+                    None
+                };
+                let diagnostic_update = if message.get("diagnostic_log").is_some() {
+                    match message["diagnostic_log"].as_bool() {
+                        Some(enabled) => Some(enabled),
+                        None => return post_dialog_error("详细诊断日志选项必须是布尔值。"),
+                    }
+                } else {
+                    None
+                };
+                let previous_quick = new_quick.as_ref().map(|_| load_quick_commands());
+                if let Some(quick) = &new_quick {
+                    save_quick_commands(quick)?;
+                }
+                if let Some(rows) = scrollback_update {
+                    save_scrollback(rows)?;
+                }
+                if let Some(enabled) = diagnostic_update {
+                    save_diagnostic_log(enabled)?;
                 }
                 save_agents(&agents)?;
+                let quick_changed = match (&previous_quick, &new_quick) {
+                    (Some(old), Some(new)) => !same_quick_commands(old, new),
+                    _ => false,
+                };
+                let sessions = load_sessions(ctx);
                 if quick_changed {
                     // 已经打开的终端页面立即换成新的快捷指令。
-                    push_quick_commands(ctx);
+                    let payload = quick_commands_message();
+                    for session in &sessions {
+                        let _ = host::post_tab_message(WEB_TAB_ID, &session.key, &payload);
+                    }
                 }
-                // 已经打开的终端页面立即应用新的完成通知与需要操作匹配。
-                let saved_agents = load_agents();
-                for session in load_sessions(ctx) {
-                    let completion = json!({
-                        "op": "completion-pattern",
-                        "pattern": notify_pattern_for_session(&session, &saved_agents),
-                    });
-                    let attention = json!({
-                        "op": "action-pattern",
-                        "pattern": action_pattern_for_session(&session, &saved_agents),
-                    });
-                    let _ = host::post_tab_message(
-                        WEB_TAB_ID,
-                        &session.key,
-                        &completion.to_string(),
-                    );
-                    let _ = host::post_tab_message(
-                        WEB_TAB_ID,
-                        &session.key,
-                        &attention.to_string(),
-                    );
+                // 已经打开的终端页面只在对应关键字真的变化时更新配置。
+                for session in &sessions {
+                    let notify = notify_pattern_for_session(session, &agents);
+                    if notify != notify_pattern_for_session(session, &previous_agents) {
+                        let message = json!({ "op": "notify-pattern", "pattern": notify });
+                        let _ = host::post_tab_message(WEB_TAB_ID, &session.key, &message.to_string());
+                    }
+                    let action = action_pattern_for_session(session, &agents);
+                    if action != action_pattern_for_session(session, &previous_agents) {
+                        let message = json!({ "op": "action-pattern", "pattern": action });
+                        let _ = host::post_tab_message(WEB_TAB_ID, &session.key, &message.to_string());
+                    }
                 }
                 post_dialog_state("已保存")?;
                 // 面板上的智能体数量跟着变。
@@ -1423,14 +1889,12 @@ impl AgentPanel {
     }
 }
 
-/// 标签关闭后延迟清理透明代理会话；期间如有页面重新附着（例如拖动重开）则保留原进程。
+/// 标签关闭后延迟清理透明代理会话；期间通过探活确认是否还有活动页面持有该会话。
 const BROKER_QUIT_TIMER: &str = "broker-quit";
 const BROKER_QUIT_DELAY_MS: u32 = 2_000;
-const BROKER_SEEN_PREFIX: &str = "broker-seen:";
-
-fn broker_seen_key(key: &str) -> String {
-    format!("{BROKER_SEEN_PREFIX}{key}")
-}
+/// 宽限期结束后仍未收到探活回应时的有界复核间隔与次数。
+const BROKER_RECHECK_MS: u32 = 500;
+const BROKER_MAX_PROBES: u32 = 4;
 
 /// 每个代理会话固定的短名，避免 Unix socket 路径过长。
 fn broker_session_name(key: &str) -> String {
@@ -1438,42 +1902,194 @@ fn broker_session_name(key: &str) -> String {
 }
 
 /// 透明代理脚本放在插件私有目录（无需额外 fs 授权）。
+/// 内容不变时不再重复覆盖写，避免每次打开/聚焦标签都产生写盘。
 fn broker_script_file() -> Option<String> {
     let dir = host::fs::plugin_dir().ok()?;
     let separator = if dir.contains('\\') { "\\" } else { "/" };
     let path = format!("{dir}{separator}{BROKER_SCRIPT_NAME}");
-    host::fs::write_file(&path, BROKER_SCRIPT).ok()?;
+    if !matches!(host::fs::read_file(&path), Ok(body) if body == BROKER_SCRIPT) {
+        host::fs::write_file(&path, BROKER_SCRIPT).ok()?;
+    }
     Some(path)
 }
 
-/// 终端页面和代理脚本共用的诊断日志，避免它无限增长。
+/// 插件侧诊断日志：与 Python 代理的 broker.log 分开存放，避免两个进程互相覆盖。
+/// panel.log 上限 128 KiB + broker.log 上限 128 KiB，总预算 256 KiB。
+const PANEL_LOG_NAME: &str = "panel.log";
 const BROKER_LOG_NAME: &str = "broker.log";
-const BROKER_LOG_LIMIT: usize = 256 * 1024;
+const PANEL_LOG_LIMIT: usize = 128 * 1024;
+/// 详细诊断日志按条数或字节数合并写入。
+const PANEL_DEBUG_BATCH_LINES: usize = 32;
+const PANEL_DEBUG_BATCH_BYTES: usize = 8 * 1024;
 
-/// 追加一行透明度代理诊断：只写插件私有目录，不需要额外 fs 授权。
-fn append_broker_log(text: &str) {
+struct PendingPanelLog {
+    lines: Vec<String>,
+    bytes: usize,
+    dropped: u64,
+}
+
+static PENDING_PANEL_LOG: std::sync::Mutex<PendingPanelLog> = std::sync::Mutex::new(PendingPanelLog {
+    lines: Vec::new(),
+    bytes: 0,
+    dropped: 0,
+});
+
+/// 终端页的诊断行：普通详细日志受诊断开关控制，失败类别日志默认保留。
+fn handle_terminal_log(value: &Value) {
+    let text = value["text"].as_str().unwrap_or_default();
+    if value["debug"].as_bool().unwrap_or(false) {
+        append_panel_debug(text);
+    } else {
+        append_panel_log(text);
+    }
+}
+
+/// 写入一批日志行；超过上限时丢弃较早内容并保留丢弃计数。
+fn write_panel_log_lines(lines: &[String], dropped: u64) -> bool {
+    let Ok(dir) = host::fs::plugin_dir() else {
+        return false;
+    };
+    let separator = if dir.contains('\\') { "\\" } else { "/" };
+    let path = format!("{dir}{separator}{}", PANEL_LOG_NAME);
+    let mut log = host::fs::read_file(&path).unwrap_or_default();
+    for line in lines {
+        log.push_str(line);
+        log.push('\n');
+    }
+    if dropped > 0 {
+        log.push_str(&format!("... dropped {dropped} earlier diagnostic lines\n"));
+    }
+    // 日志保留行数跟随终端回滚行数设置：只保留最新的 N 行，较早的行删除。
+    let keep_lines = load_scrollback() as usize;
+    let entries: Vec<&str> = log.lines().collect();
+    if entries.len() > keep_lines {
+        let skipped = entries.len() - keep_lines;
+        let mut kept: Vec<String> = entries[skipped..]
+            .iter()
+            .map(|line| (*line).to_owned())
+            .collect();
+        if let Some(first) = kept.first_mut() {
+            *first = format!("... dropped {skipped} earlier log lines | {first}");
+        }
+        log = kept.join("\n");
+        log.push('\n');
+    }
+    if log.len() > PANEL_LOG_LIMIT {
+        let mut start = log.len() - PANEL_LOG_LIMIT / 2;
+        while start < log.len() && !log.is_char_boundary(start) {
+            start += 1;
+        }
+        let skipped_lines = log[..start].matches('\n').count();
+        if let Some(next) = log[start..].find('\n') {
+            start += next + 1;
+        }
+        log = format!(
+            "... dropped {skipped_lines} earlier lines\n{}",
+            &log[start..]
+        );
+    }
+    host::fs::write_file(&path, &log).is_ok()
+}
+
+/// 立即写入故障/失败日志（严重错误不合并延迟）。
+fn append_panel_log(text: &str) {
     let text = text.trim();
     if text.is_empty() {
         return;
     }
-    let Ok(dir) = host::fs::plugin_dir() else {
-        return;
-    };
-    let separator = if dir.contains('\\') { "\\" } else { "/" };
-    let path = format!("{dir}{separator}{}", BROKER_LOG_NAME);
-    let mut log = host::fs::read_file(&path).unwrap_or_default();
     let line: String = text.chars().take(500).collect();
-    log.push_str(&format!("{} page {}\n", now_ms(), line));
-    if log.len() > BROKER_LOG_LIMIT {
-        let keep: String = log.chars().skip(log.chars().count() / 2).collect();
-        log = keep;
+    let entry = format!("{} page {}", now_ms(), line);
+    if !write_panel_log_lines(&[entry], 0) {
+        if let Ok(mut pending) = PENDING_PANEL_LOG.lock() {
+            pending.dropped += 1;
+        }
     }
-    let _ = host::fs::write_file(&path, &log);
+}
+
+/// 详细诊断日志：仅在诊断开关开启时记录，累计 32 条或 8 KiB 后合并写一次。
+fn append_panel_debug(text: &str) {
+    if !diagnostic_log_enabled() {
+        return;
+    }
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let line: String = text.chars().take(500).collect();
+    let entry = format!("{} page {}", now_ms(), line);
+    let flush = {
+        let Ok(mut pending) = PENDING_PANEL_LOG.lock() else {
+            return;
+        };
+        pending.bytes = pending.bytes.saturating_add(entry.len() + 1);
+        pending.lines.push(entry);
+        if pending.lines.len() >= PANEL_DEBUG_BATCH_LINES
+            || pending.bytes >= PANEL_DEBUG_BATCH_BYTES
+        {
+            Some((
+                std::mem::take(&mut pending.lines),
+                std::mem::take(&mut pending.dropped),
+            ))
+        } else {
+            None
+        }
+    };
+    if let Some((lines, dropped)) = flush {
+        if let Ok(mut pending) = PENDING_PANEL_LOG.lock() {
+            pending.bytes = 0;
+        }
+        if !write_panel_log_lines(&lines, dropped) {
+            if let Ok(mut pending) = PENDING_PANEL_LOG.lock() {
+                pending.dropped += lines.len() as u64 + dropped;
+            }
+        }
+    }
+}
+
+/// 在已有生命周期事件中尽力刷出剩余详细日志，不额外创建定时器。
+fn flush_panel_debug_log() {
+    let (lines, dropped) = {
+        let Ok(mut pending) = PENDING_PANEL_LOG.lock() else {
+            return;
+        };
+        pending.bytes = 0;
+        (
+            std::mem::take(&mut pending.lines),
+            std::mem::take(&mut pending.dropped),
+        )
+    };
+    if lines.is_empty() && dropped == 0 {
+        return;
+    }
+    if !write_panel_log_lines(&lines, dropped) {
+        if let Ok(mut pending) = PENDING_PANEL_LOG.lock() {
+            pending.dropped += lines.len() as u64 + dropped;
+        }
+    }
+}
+
+/// 清除插件私有目录下的诊断日志：清空内存缓冲，并截断已存在的 panel.log / broker.log。
+fn clear_panel_logs() -> Result<(), Error> {
+    if let Ok(mut pending) = PENDING_PANEL_LOG.lock() {
+        pending.lines.clear();
+        pending.bytes = 0;
+        pending.dropped = 0;
+    }
+    let dir = host::fs::plugin_dir()?;
+    let separator = if dir.contains('\\') { "\\" } else { "/" };
+    for name in [PANEL_LOG_NAME, BROKER_LOG_NAME] {
+        let path = format!("{dir}{separator}{name}");
+        if host::fs::stat(&path).is_ok() {
+            host::fs::write_file(&path, "")?;
+        }
+    }
+    Ok(())
 }
 
 /// 结束某个透明代理会话；重复关闭或本来就没有会话时忽略错误。
 fn quit_broker_session(key: &str) {
     let Some(script) = broker_script_file() else {
+        append_panel_log(&format!("broker stop failed key={key}: script unavailable"));
         return;
     };
     let command = format!(
@@ -1481,7 +2097,9 @@ fn quit_broker_session(key: &str) {
         shell_quote(&script),
         shell_quote(&broker_session_name(key))
     );
-    let _ = run_shell(&command);
+    if run_shell(&command).is_none() {
+        append_panel_log(&format!("broker stop failed key={key}"));
+    }
 }
 
 /// 在主体编辑器区域打开一个 Web Tab；页面内部恰好创建一个 PTY。
@@ -1511,6 +2129,8 @@ fn open_agent_terminal(
         broker_script: broker_script_file().unwrap_or_default(),
         notify_pattern: notify_pattern.trim().to_owned(),
         action_pattern: action_pattern.trim().to_owned(),
+        scrollback: load_scrollback(),
+        diagnostic_log: diagnostic_log_enabled(),
     })
     .map_err(|error| Error::Invalid(error.to_string()))?;
     let icon = icon.trim();
@@ -1552,7 +2172,7 @@ fn short_id(id: &str) -> String {
     format!("{:04x}", fnv1a(id.as_bytes()) as u16)
 }
 
-/// 会话对应智能体的完成通知匹配；旧配置为空时终端页使用默认匹配。
+/// 会话对应智能体的触发消息通知关键字；旧配置为空时终端页使用默认关键字。
 fn notify_pattern_for_session(session: &Session, agents: &[Agent]) -> String {
     agents
         .iter()
@@ -1561,7 +2181,7 @@ fn notify_pattern_for_session(session: &Session, agents: &[Agent]) -> String {
         .unwrap_or_default()
 }
 
-/// 会话对应智能体的需要用户操作匹配；旧配置为空时终端页使用默认匹配。
+/// 会话对应智能体的需要用户操作关键字；旧配置为空时终端页使用默认关键字。
 fn action_pattern_for_session(session: &Session, agents: &[Agent]) -> String {
     agents
         .iter()
@@ -1588,10 +2208,10 @@ fn shells() -> &'static [&'static str] {
 }
 
 /// 渲染/推送面板数据：会话列表、智能体数量、项目名。
-fn panel_data(ctx: &Invocation) -> Value {
-    let mut sessions = load_sessions(ctx);
-    // 最新的会话排在最前面。
-    sessions.sort_by(|a, b| {
+fn panel_data_from(ctx: &Invocation, sessions: &[Session]) -> Value {
+    // 最新的会话排在最前面；只排序引用列表，不复制会话里的字符串和图标。
+    let mut sorted: Vec<&Session> = sessions.iter().collect();
+    sorted.sort_by(|a, b| {
         b.created_ms
             .cmp(&a.created_ms)
             .then_with(|| b.id.cmp(&a.id))
@@ -1599,7 +2219,7 @@ fn panel_data(ctx: &Invocation) -> Value {
     let agents = load_agents();
     let root = project_root(ctx);
     json!({
-        "sessions": sessions
+        "sessions": sorted
             .iter()
             .map(|session| json!({
                 "id": session.id,
@@ -1620,7 +2240,12 @@ fn panel_data(ctx: &Invocation) -> Value {
 
 /// 把最新的会话数据推给面板页，不重建整个视图（搜索框和滚动位置都还在）。
 fn push_sessions(ctx: &Invocation) {
-    let data = panel_data(ctx);
+    let sessions = load_sessions(ctx);
+    push_sessions_from(ctx, &sessions);
+}
+
+fn push_sessions_from(ctx: &Invocation, sessions: &[Session]) {
+    let data = panel_data_from(ctx, sessions);
     let _ = host::post_view_message(VIEW, &json!({ "op": "data", "data": data }).to_string());
 }
 
@@ -1708,7 +2333,15 @@ fn post_dialog_state(status: &str) -> Result<(), Error> {
         .collect();
     host::post_view_message(
         DIALOG,
-        &json!({ "op": "state", "status": status, "agents": agents, "quick": quick }).to_string(),
+        &json!({
+            "op": "state",
+            "status": status,
+            "agents": agents,
+            "quick": quick,
+            "scrollback": load_scrollback(),
+            "diagnostic_log": diagnostic_log_enabled(),
+        })
+        .to_string(),
     )
 }
 
@@ -1801,91 +2434,81 @@ fn attention_key(tab_key: &str) -> String {
     format!("{ATTENTION_PREFIX}{tab_key}")
 }
 
+/// 按会话保存已提醒的轮次，兼容旧版本的行指纹。
+const NOTIFIED_LINES_PREFIX: &str = "notified-lines:";
+const NOTIFIED_LINES_LIMIT: usize = 500;
+
+fn notified_lines_key(tab_key: &str) -> String {
+    format!("{NOTIFIED_LINES_PREFIX}{tab_key}")
+}
+
+fn load_notified_lines(tab_key: &str) -> Vec<String> {
+    host::storage::get(&notified_lines_key(tab_key))
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// 同一提交只接收一次结果。缓存里仍保留上下文指纹和行号用于排查重绘，
+/// 新一轮即使两者完全相同也能立即通知。旧页面没有轮次，沿用内容指纹。
+fn remember_notification(tab_key: &str, message: &Value, op: &str, summary: &str) -> bool {
+    let turn = message["turn"].as_str().unwrap_or_default();
+    let context = message["context"].as_str().unwrap_or_default();
+    let line = message["line"].as_u64().unwrap_or(0);
+    let fingerprint = completion_fingerprint(&format!("{summary}\n{context}"));
+    let prefix = if turn.is_empty() {
+        format!("{op}:{fingerprint}:")
+    } else {
+        format!("turn:{}:", completion_fingerprint(turn))
+    };
+    let mut entries = load_notified_lines(tab_key);
+    if entries.iter().any(|item| item.starts_with(&prefix)) {
+        append_panel_debug(&format!(
+            "notification-dedup op={op} key={tab_key} turn={turn} line={line}"
+        ));
+        return false;
+    }
+    entries.push(format!("{prefix}{op}:{fingerprint}:{line}"));
+    let excess = entries.len().saturating_sub(NOTIFIED_LINES_LIMIT);
+    entries.drain(0..excess);
+    if let Ok(raw) = serde_json::to_string(&entries) {
+        let _ = host::storage::set(&notified_lines_key(tab_key), &raw);
+    }
+    true
+}
+
 fn completion_fingerprint(summary: &str) -> String {
     format!("{:016x}", fnv1a(summary.as_bytes()))
 }
 
-/// 一条任务完成去重记录：完整状态行的指纹与原文。
+/// 一条任务完成去重记录：完整状态行的指纹、原文与记录时间。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CompletionRecord {
     fingerprint: String,
     summary: String,
+    #[serde(default)]
+    at_ms: u64,
 }
 
-/// 记录中已有相同完成状态行时不再重复通知（拖动分界线重放旧输出也命中这里）。
-fn completion_dedup_hit(records: &[CompletionRecord], fingerprint: &str) -> bool {
-    records
-        .iter()
-        .any(|record| record.fingerprint == fingerprint)
+/// 很短时间窗内重复的同一提示（整屏重绘/重放）才去重；跨过时间窗的同文本新事件照常提醒。
+const NOTIFY_DEDUP_WINDOW_MS: u64 = 2_000;
+
+fn completion_dedup_hit(records: &[CompletionRecord], fingerprint: &str, now_ms: u64) -> bool {
+    records.iter().any(|record| {
+        record.fingerprint == fingerprint && now_ms.saturating_sub(record.at_ms) < NOTIFY_DEDUP_WINDOW_MS
+    })
 }
 
-/// 终端页面报告的智能体任务完成：同一会话里相同标记（包括重放旧输出）只通知一次，
-/// 然后通过宿主通知气泡提醒用户；IDE 窗口不在前台时宿主会同步到系统通知中心。
 fn notify_task_done(tab_key: &str, message: &Value, ctx: &Invocation) {
-    let Some(summary) = message["summary"]
-        .as_str()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-    else {
-        return;
-    };
-    let summary: String = summary.chars().take(COMPLETION_SUMMARY_LIMIT).collect();
-    // 通知消息的同时更新会话状态：侧边栏/最近会话显示「已完成」。
-    if mark_session_task_done(ctx, tab_key) {
-        push_sessions(ctx);
-    }
-    let fingerprint = completion_fingerprint(&summary);
-    let key = completion_key(tab_key);
-    let mut records: Vec<CompletionRecord> = host::storage::get(&key)
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<Vec<CompletionRecord>>(&raw).ok())
-        .unwrap_or_default();
-    if completion_dedup_hit(&records, &fingerprint) {
-        return;
-    }
-    records.push(CompletionRecord {
-        fingerprint: fingerprint.clone(),
-        summary: summary.clone(),
-    });
-    let excess = records.len().saturating_sub(COMPLETION_LIMIT);
-    if excess > 0 {
-        records.drain(0..excess);
-    }
-    if let Ok(raw) = serde_json::to_string(&records) {
-        let _ = host::storage::set(&key, &raw);
-    }
-    let session = load_sessions(ctx)
-        .into_iter()
-        .find(|session| session.key == tab_key);
-    let session_title = session
-        .as_ref()
-        .map(session_tab_title)
-        .unwrap_or_default();
-    let agent_name = session
-        .as_ref()
-        .map(|session| session.agent.trim())
-        .filter(|name| !name.is_empty())
-        .unwrap_or("智能体")
-        .to_owned();
-    let body = if session_title.is_empty() {
-        summary.clone()
-    } else {
-        format!("{session_title}：{summary}")
-    };
-    let title = format!("{agent_name} 任务完成");
-    let action = NotificationAction::new("查看会话", "focus-terminal").argument(tab_key);
-    let _ = host::notify_with_actions(
-        NotificationLevel::Info,
-        &title,
-        &body,
-        &[action],
-    );
+    notify_session(tab_key, message, ctx, false);
 }
 
-/// 终端页面报告的「需要用户操作」提示：授权/确认/等待输入时通知用户，
-/// 同时把会话状态更新为「需要操作」。
 fn notify_needs_action(tab_key: &str, message: &Value, ctx: &Invocation) {
+    notify_session(tab_key, message, ctx, true);
+}
+
+fn notify_session(tab_key: &str, message: &Value, ctx: &Invocation, needs_action: bool) {
     let Some(summary) = message["summary"]
         .as_str()
         .map(str::trim)
@@ -1894,35 +2517,56 @@ fn notify_needs_action(tab_key: &str, message: &Value, ctx: &Invocation) {
         return;
     };
     let summary: String = summary.chars().take(COMPLETION_SUMMARY_LIMIT).collect();
-    let context = message["context"].as_str().unwrap_or_default();
-    if mark_session_needs_action(ctx, tab_key) {
-        push_sessions(ctx);
-    }
-    // 授权提示经常整屏重绘，按「提示行 + 前文」指纹去重；重放旧输出不再重复提醒。
-    let mut seed = String::with_capacity(summary.len() + context.len() + 1);
-    seed.push_str(&summary);
-    seed.push('\n');
-    seed.push_str(context);
-    let fingerprint = format!("{:016x}", fnv1a(seed.as_bytes()));
-    let key = attention_key(tab_key);
-    let mut records: Vec<CompletionRecord> = host::storage::get(&key)
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<Vec<CompletionRecord>>(&raw).ok())
-        .unwrap_or_default();
-    if completion_dedup_hit(&records, &fingerprint) {
+    let line = message["line"].as_u64().unwrap_or(0);
+    let turn = message["turn"].as_str().unwrap_or_default();
+    let (op, level, label) = if needs_action {
+        ("needs-action", NotificationLevel::Warning, "需要你操作")
+    } else {
+        ("task-done", NotificationLevel::Info, "任务完成")
+    };
+    let fresh = remember_notification(tab_key, message, op, &summary);
+    // 过期轮次不能覆盖新任务的运行状态。兼容旧页面重发状态的行为。
+    if !fresh && !turn.is_empty() {
         return;
     }
-    records.push(CompletionRecord {
-        fingerprint,
-        summary: summary.clone(),
-    });
-    let excess = records.len().saturating_sub(ATTENTION_LIMIT);
-    if excess > 0 {
-        records.drain(0..excess);
+    let changed = if needs_action {
+        mark_session_needs_action(ctx, tab_key)
+    } else {
+        mark_session_task_done(ctx, tab_key)
+    };
+    if changed {
+        push_sessions(ctx);
     }
-    if let Ok(raw) = serde_json::to_string(&records) {
-        let _ = host::storage::set(&key, &raw);
+    if !fresh {
+        return;
+    }
+    // 只有不带轮次的旧页面才需要短时间窗去重。
+    if turn.is_empty() {
+        let (key, fingerprint, limit) = if needs_action {
+            let context = message["context"].as_str().unwrap_or_default();
+            (attention_key(tab_key), completion_fingerprint(&format!("{summary}\n{context}")), ATTENTION_LIMIT)
+        } else {
+            (completion_key(tab_key), completion_fingerprint(&summary), COMPLETION_LIMIT)
+        };
+        let mut records: Vec<CompletionRecord> = host::storage::get(&key)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let now = now_ms();
+        if completion_dedup_hit(&records, &fingerprint, now) {
+            append_panel_debug(&format!("notification-dedup op={op} key={tab_key}"));
+            return;
+        }
+        records.push(CompletionRecord {
+            fingerprint,
+            summary: summary.clone(),
+            at_ms: now,
+        });
+        records.drain(0..records.len().saturating_sub(limit));
+        if let Ok(raw) = serde_json::to_string(&records) {
+            let _ = host::storage::set(&key, &raw);
+        }
     }
     let session = load_sessions(ctx)
         .into_iter()
@@ -1942,15 +2586,21 @@ fn notify_needs_action(tab_key: &str, message: &Value, ctx: &Invocation) {
     } else {
         format!("{session_title}：{summary}")
     };
-    let title = format!("{agent_name} 需要你操作");
+    let title = format!("{agent_name} {label}");
     let action = NotificationAction::new("查看会话", "focus-terminal").argument(tab_key);
-    let _ = host::notify_with_actions(NotificationLevel::Warning, &title, &body, &[action]);
+    append_panel_debug(&format!(
+        "notification-dispatch op={op} key={tab_key} turn={turn} line={line}"
+    ));
+    if host::notify_with_actions(level, &title, &body, &[action]).is_err() {
+        host::notify(level, &title, &body);
+    }
 }
 
 /// 会话被删掉时顺手清掉它的任务完成与待操作提示去重记录。
 fn clear_completions(tab_key: &str) {
     let _ = host::storage::delete(&completion_key(tab_key));
     let _ = host::storage::delete(&attention_key(tab_key));
+    let _ = host::storage::delete(&notified_lines_key(tab_key));
 }
 
 fn load_quick_position() -> Option<QuickPosition> {
@@ -1972,6 +2622,17 @@ fn enabled_quick_commands() -> Vec<QuickCommand> {
         .into_iter()
         .filter(|command| command.enabled)
         .collect()
+}
+
+/// 比较两份快捷指令配置是否等价（用于保存后判断是否需要广播）。
+fn same_quick_commands(a: &[QuickCommand], b: &[QuickCommand]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            x.id == y.id
+                && x.name == y.name
+                && x.content == y.content
+                && x.enabled == y.enabled
+        })
 }
 
 /// 推给终端页面的快捷指令消息（只含启用中的）。
@@ -2335,7 +2996,7 @@ fn pick_unclaimed(output: &str, claimed: &[String], created_ms: u64) -> Option<S
 /// `{root}` `{slug}` `{bare}` `{sid}` 会被替换。
 fn run_agent_command(template: &str, root: &str, sid: &str) -> Option<String> {
     let command = template
-        .replace("{root}", root)
+        .replace("{root}", &shell_quote(root))
         .replace("{slug}", &slugify(root))
         .replace("{bare}", slugify(root).trim_start_matches('-'))
         .replace("{sid}", &shell_quote(sid));
@@ -2366,7 +3027,7 @@ fn read_titles(template: &str, root: &str, sids: &[String]) -> Vec<(String, Stri
     }
     // 模板里的 {sid} 换成当前循环变量 "$s"，再把每个 sid 的输出前缀上它自己。
     let inner = template
-        .replace("{root}", root)
+        .replace("{root}", &shell_quote(root))
         .replace("{slug}", &slugify(root))
         .replace("{bare}", slugify(root).trim_start_matches('-'))
         .replace("{sid}", "\"$s\"");
@@ -2390,71 +3051,134 @@ fn read_titles(template: &str, root: &str, sids: &[String]) -> Vec<(String, Stri
         .collect()
 }
 
-/// 终端里执行 /rename 之后，把智能体记下的标题同步到会话上。
-fn sync_titles(ctx: &Invocation) -> bool {
-    let Some(root) = project_root(ctx) else {
-        return false;
+/// 一次同步的结果：SID 变化不展示在面板上，标题变化才需要推送面板。
+#[derive(Default)]
+struct SyncResult {
+    sid_changed: bool,
+    title_changed: bool,
+}
+
+/// 在当前会话快照上执行标题同步：同轮按命令模板复用 SID 探测，先保存成功再回写标签。
+fn sync_sessions(
+    ctx: &Invocation,
+    root: Option<&str>,
+    sessions: &mut Vec<Session>,
+    do_id: bool,
+    do_title: bool,
+    recent_renames: &mut std::collections::HashMap<String, (String, u64)>,
+    now: u64,
+) -> SyncResult {
+    let Some(root) = root else {
+        return SyncResult::default();
     };
-    let mut sessions = load_sessions(ctx);
-    let mut changed = false;
+    let mut result = SyncResult::default();
+    recent_renames.retain(|_, (_, until)| *until > now);
+    // 只记录实际变更的下标和旧值，保存失败时逆序恢复，避免整表深拷贝。
+    let mut sid_changes: Vec<(usize, String)> = Vec::new();
+    let mut title_changes: Vec<(usize, String)> = Vec::new();
 
     // 先把还没绑定会话 id 的运行中会话绑到它自己的 id 上（挑一个还没被占用的）。
-    let mut claimed: Vec<String> = sessions
-        .iter()
-        .map(|s| s.sid.clone())
-        .filter(|s| !s.is_empty())
-        .collect();
-    for session in sessions.iter_mut() {
-        if !session.running || !session.sid.is_empty() {
-            continue;
-        }
-        let Some(profile) = profile_for(&session.command) else {
-            continue;
-        };
-        if let Some(sid) = resolve_sid(profile.id_command, &root, &claimed, session.created_ms) {
-            claimed.push(sid.clone());
-            session.sid = sid;
-            changed = true;
+    if do_id {
+        let mut claimed: Vec<String> = sessions
+            .iter()
+            .map(|s| s.sid.clone())
+            .filter(|s| !s.is_empty())
+            .collect();
+        // 缓存只活一轮：同一命令模板只执行一次，失败结果同轮复用，下一轮可重试。
+        let mut scans: std::collections::HashMap<&'static str, Option<String>> =
+            std::collections::HashMap::new();
+        for index in 0..sessions.len() {
+            if !sessions[index].running || !sessions[index].sid.is_empty() {
+                continue;
+            }
+            let Some(profile) = profile_for(&sessions[index].command) else {
+                continue;
+            };
+            let output = scans
+                .entry(profile.id_command)
+                .or_insert_with(|| run_agent_command(profile.id_command, root, ""));
+            let Some(raw) = output.as_deref() else {
+                continue;
+            };
+            if let Some(sid) = pick_unclaimed(raw, &claimed, sessions[index].created_ms) {
+                claimed.push(sid.clone());
+                let old = std::mem::replace(&mut sessions[index].sid, sid);
+                sid_changes.push((index, old));
+                result.sid_changed = true;
+            }
         }
     }
 
-    // 只读每个会话自己的标题文件；同一批会话合并成一次 shell 调用，轮询可以快一些。
-    let mut groups: Vec<(&'static str, Vec<String>)> = Vec::new();
-    for session in sessions.iter() {
-        if !session.running || session.sid.is_empty() {
-            continue;
+    // 只读每个会话自己的标题文件；同一批会话合并成一次 shell 调用。
+    if do_title {
+        let mut groups: Vec<(&'static str, Vec<String>)> = Vec::new();
+        for session in sessions.iter() {
+            if !session.running || session.sid.is_empty() {
+                continue;
+            }
+            let Some(profile) = profile_for(&session.command) else {
+                continue;
+            };
+            let Some(command) = profile.title_command else {
+                continue;
+            };
+            match groups.iter_mut().find(|(template, _)| *template == command) {
+                Some((_, sids)) => sids.push(session.sid.clone()),
+                None => groups.push((command, vec![session.sid.clone()])),
+            }
         }
-        let Some(profile) = profile_for(&session.command) else {
-            continue;
-        };
-        let Some(command) = profile.title_command else {
-            continue;
-        };
-        match groups.iter_mut().find(|(template, _)| *template == command) {
-            Some((_, sids)) => sids.push(session.sid.clone()),
-            None => groups.push((command, vec![session.sid.clone()])),
+        let mut titles: Vec<(String, String)> = Vec::new();
+        for (command, sids) in &groups {
+            titles.extend(read_titles(command, root, sids));
+        }
+        for index in 0..sessions.len() {
+            if !sessions[index].running || sessions[index].sid.is_empty() {
+                continue;
+            }
+            let Some((_, text)) = titles
+                .iter()
+                .find(|(sid, _)| *sid == sessions[index].sid)
+            else {
+                continue;
+            };
+            let Some(title) = clean_title(text) else {
+                continue;
+            };
+            if title == sessions[index].title {
+                // 文件已经同步到新标题，结束宽限期。
+                recent_renames.remove(&sessions[index].key);
+                continue;
+            }
+            // 刚改名的会话在宽限期内跳过旧文件回读；到期后恢复核对。
+            if let Some((_pending, until)) = recent_renames.get(&sessions[index].key).cloned() {
+                if now < until {
+                    continue;
+                }
+                recent_renames.remove(&sessions[index].key);
+            }
+            let old = std::mem::replace(&mut sessions[index].title, title);
+            title_changes.push((index, old));
         }
     }
-    let mut titles: Vec<(String, String)> = Vec::new();
-    for (command, sids) in &groups {
-        titles.extend(read_titles(command, &root, sids));
-    }
-    for session in sessions.iter_mut() {
-        if !session.running || session.sid.is_empty() {
-            continue;
+
+    if result.sid_changed || !title_changes.is_empty() {
+        if save_sessions(ctx, sessions).is_err() {
+            // 保存失败时逆序恢复本轮修改，保留原快照等待下次重试。
+            for (index, old_title) in title_changes.into_iter().rev() {
+                sessions[index].title = old_title;
+            }
+            for (index, old_sid) in sid_changes.into_iter().rev() {
+                sessions[index].sid = old_sid;
+            }
+            return SyncResult::default();
         }
-        let Some((_, text)) = titles.iter().find(|(sid, _)| *sid == session.sid) else {
-            continue;
-        };
-        let Some(title) = clean_title(text) else {
-            continue;
-        };
-        if title != session.title {
-            session.title = title;
-            let tab_title = session_tab_title(session);
+        // 标题变化先保存成功，再更新标签和面板。
+        for (index, _old_title) in title_changes {
+            let key = sessions[index].key.clone();
+            let tab_title = session_tab_title(&sessions[index]);
             let _ = host::update_web_tab(
                 WEB_TAB_ID,
-                &session.key,
+                &key,
                 &WebTabPatch {
                     title: Some(tab_title.clone()),
                     ..Default::default()
@@ -2462,16 +3186,13 @@ fn sync_titles(ctx: &Invocation) -> bool {
             );
             let _ = host::post_tab_message(
                 WEB_TAB_ID,
-                &session.key,
+                &key,
                 &json!({ "op": "title", "title": tab_title }).to_string(),
             );
-            changed = true;
+            result.title_changed = true;
         }
     }
-    if changed {
-        let _ = save_sessions(ctx, &sessions);
-    }
-    changed
+    result
 }
 
 /// 配置图标必须是插件包内的相对 SVG 路径，或 OpenIDEA 支持的 PNG 数据 URI。
@@ -3279,7 +4000,7 @@ mod host_tests {
             mock.closed_web_tabs()
                 .contains(&(WEB_TAB_ID.to_owned(), session.key))
         );
-        assert!(mock.timers().keys().all(|id| id == WATCH_TIMER));
+        assert!(mock.timers().keys().all(|id| id.starts_with(WATCH_TIMER_PREFIX)));
     }
 
     #[test]
@@ -3339,7 +4060,7 @@ mod host_tests {
         }).to_string()), &ctx).unwrap();
         assert!(stored_sessions(&mock).is_empty());
         assert_eq!(mock.closed_web_tabs().len(), 2);
-        assert!(mock.timers().keys().all(|id| id == WATCH_TIMER));
+        assert!(mock.timers().keys().all(|id| id.starts_with(WATCH_TIMER_PREFIX)));
     }
 
     #[test]
@@ -3805,6 +4526,48 @@ mod host_tests {
     }
 
     #[test]
+    fn notification_turn_survives_redraw_but_not_a_new_submission() {
+        let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
+        let ctx = mock.invocation();
+        let mut panel = AgentPanel::default();
+        let session = session_stub("1", "新会话", "agent-1", 1, 1, true);
+        save_sessions(&ctx, &[session]).unwrap();
+        let mut send = |value: Value| {
+            panel
+                .handle(
+                    WEB_TAB_ID,
+                    ViewEvent::from_tab_message("agent-1".to_owned(), value.to_string()),
+                    &ctx,
+                )
+                .unwrap();
+        };
+        let prompt = json!({"op":"needs-action", "summary":"╭─ Ask ─", "line":17488,
+                            "context":"选择", "turn":"a"});
+        send(json!({"op":"session-input", "turn":"a"}));
+        send(prompt.clone());
+        assert!(!mock.notifications()[0].body.contains("第 17488 行"));
+        send(json!({"op":"pty-input", "data":"\r"}));
+        send(json!({"op":"history-append", "text":"1", "managed":true}));
+        assert!(stored_sessions(&mock)[0].needs_action);
+        send(json!({"op":"needs-action", "summary":"╭─ Ask ─", "line":18402,
+                    "context":"输入", "turn":"a"}));
+        assert_eq!(mock.notifications().len(), 1);
+        send(json!({"op":"session-input", "turn":"b"}));
+        send(prompt.clone());
+        assert!(!stored_sessions(&mock)[0].needs_action);
+        let mut next = prompt;
+        next["turn"] = json!("b");
+        send(next);
+        assert_eq!(mock.notifications().len(), 2);
+        for turn in ["c", "d"] {
+            send(json!({"op":"session-input", "turn":turn}));
+            send(json!({"op":"task-done", "summary":"Completed in", "turn":turn}));
+            assert!(stored_sessions(&mock)[0].task_done);
+        }
+        assert_eq!(mock.notifications().len(), 4);
+    }
+
+    #[test]
     fn task_completion_sends_a_notification_once_per_unique_completion() {
         let mock = MockHost::install().with_capabilities(&["storage", "project.read"]);
         config(&mock);
@@ -4022,9 +4785,11 @@ mod host_tests {
         let records = vec![CompletionRecord {
             fingerprint: first.clone(),
             summary: "Completed in 2s · ⚡ 111 tok/s".to_owned(),
+            at_ms: 10_000,
         }];
-        assert!(completion_dedup_hit(&records, &first));
-        assert!(!completion_dedup_hit(&records, &second));
+        assert!(completion_dedup_hit(&records, &first, 11_000));
+        assert!(!completion_dedup_hit(&records, &first, 15_000));
+        assert!(!completion_dedup_hit(&records, &second, 11_000));
     }
 
     #[test]

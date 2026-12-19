@@ -1,6 +1,9 @@
 # macOS
 .DS_Store
 
+# 本地 Python 字节码缓存
+__pycache__/
+
 # 构建缓存（cargo 的 CARGO_TARGET_DIR 指向这里）
 /.cargo-target/
 
