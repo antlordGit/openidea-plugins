@@ -21,6 +21,7 @@ import json
 import os
 import pty
 import select
+import shutil
 import signal
 import socket
 import struct
@@ -64,7 +65,7 @@ def write_log(message):
                     handle.write(kept)
         except OSError:
             pass
-        stamp = time.strftime("%m-%d %H:%M:%S")
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
         with open(path, "a", encoding="utf-8", errors="replace") as handle:
             handle.write("%s %d %s\n" % (stamp, os.getpid(), message))
     except OSError:
@@ -107,7 +108,188 @@ def kill_child(pid, sig=signal.SIGTERM):
             pass
 
 
+def session_token(identifier):
+    """从 antlord2-<hash> 里取 4 位短标识，用于进程名。"""
+    suffix = identifier.rsplit("-", 1)[-1]
+    token = "".join(ch for ch in suffix if ch.isalnum())[:4]
+    return token or "0000"
+
+
+PROCESS_PREFIX = "openidea-agents-"
+
+
+def process_lock_path(number):
+    return os.path.join(tempfile.gettempdir(), ".%s%d.lock" % (PROCESS_PREFIX, number))
+
+
+def process_binary_path(number):
+    return os.path.join(tempfile.gettempdir(), "%s%d" % (PROCESS_PREFIX, number))
+
+
+def lock_owner_alive(pid):
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def acquire_process_label(identifier):
+    """按 1、2、3… 分配空闲编号做进程名，返回 (名称, 编号, 锁文件路径)。
+
+    锁文件保证并发的多个会话拿到不同编号；异常退出留下的锁在下次遇到时按 pid 清理。
+    """
+    for number in range(1, 10000):
+        lock_path = process_lock_path(number)
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            try:
+                with open(lock_path, "r", encoding="utf-8") as handle:
+                    owner = int(handle.read().strip() or "0")
+            except (OSError, ValueError):
+                owner = 0
+            if owner and lock_owner_alive(owner):
+                continue
+            try:
+                os.unlink(lock_path)
+            except OSError:
+                pass
+            continue
+        except OSError:
+            break
+        try:
+            os.write(fd, str(os.getpid()).encode("ascii"))
+        finally:
+            os.close(fd)
+        return PROCESS_PREFIX + str(number), number, lock_path
+    return "", None, None
+
+
+def broker_comm(identifier, role):
+    """Linux 下透明代理 Python 进程的短名（comm 上限 15 字节）。"""
+    return ("openidea-%s-%s" % (role, session_token(identifier)))[:15]
+
+
+def set_linux_comm(name):
+    """Linux 通过 prctl 设置进程 comm；其他平台和失败情况直接忽略。"""
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl(15, ctypes.c_char_p(name.encode("utf-8", "replace")), 0, 0, 0)
+    except Exception:  # noqa: BLE001 - 改名失败不影响会话
+        pass
+
+
+TITLE_SHIM_NAME = "openidea-title-shim.js"
+# Node 智能体会调用 process.title 把进程名改成自己的品牌名（如 minimax-code），
+# 这里预加载脚本冻结 process.title，让进程管理器和 ps 保持 openidea-agents-N。
+TITLE_SHIM = (
+    'const name = process.env.OPENIDEA_AGENT_NAME;\n'
+    'if (name) {\n'
+    '  try { delete process.env.OPENIDEA_AGENT_NAME; } catch (e) {}\n'
+    '  try { Object.defineProperty(process, "title", { configurable: true, get: () => name, set: () => {} }); } catch (e) {}\n'
+    '}\n'
+)
+
+
+def title_shim_file():
+    """把预加载脚本写到代理脚本旁边；内容不变则不重复写。"""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), TITLE_SHIM_NAME)
+    try:
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                if handle.read() == TITLE_SHIM:
+                    return path
+        except OSError:
+            pass
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(TITLE_SHIM)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        return path
+    except OSError:
+        return None
+
+
+def read_shebang(path):
+    """返回 shebang 解释器命令与附加参数；非脚本返回 None。"""
+    try:
+        with open(path, "rb") as handle:
+            first = handle.readline(512)
+    except OSError:
+        return None
+    if not first.startswith(b"#!"):
+        return None
+    parts = first[2:].decode("utf-8", "replace").strip().split()
+    if not parts:
+        return None
+    interpreter, rest = parts[0], parts[1:]
+    if os.path.basename(interpreter) == "env":
+        if not rest or rest[0].startswith("-"):
+            return None
+        command = shutil.which(rest[0])
+        if not command:
+            return None
+        return command, rest[1:]
+    return interpreter, rest
+
+
+def exec_agent(program, args, label, number, shim):
+    """以自定义进程名启动智能体；脚本型命令直接经解释器启动以保留 argv[0]。"""
+    if not label:
+        os.execvp(program, [program] + args)
+        return
+    absolute = os.sep in program or (os.altsep and os.altsep in program)
+    path = program if absolute else (shutil.which(program) or program)
+    env = os.environ.copy()
+    shebang = read_shebang(path)
+    if shebang:
+        command, options = shebang
+        if shim and os.path.basename(command).lower() in ("node", "node.exe"):
+            # Node 智能体会覆盖 process.title，用 --require 冻结它。
+            argv = [label] + options + ["--require", shim] + [path] + args
+            env["OPENIDEA_AGENT_NAME"] = label
+        else:
+            argv = [label] + options + [path] + args
+    else:
+        command = path
+        argv = [label] + args
+    os.execvpe(linked_binary(command, number), argv, env)
+
+
+def linked_binary(command, number):
+    """把可执行文件硬链接成 openidea-agents-N：活动监视器的进程名取文件名。"""
+    if not number:
+        return command
+    link = process_binary_path(number)
+    try:
+        target = os.path.realpath(command)
+        try:
+            os.unlink(link)
+        except FileNotFoundError:
+            pass
+        os.link(target, link)
+        return link
+    except OSError:
+        return command
+
+
 def server(identifier, program, args):
+    label, number, label_lock = acquire_process_label(identifier)
+    shim = title_shim_file()
+    set_linux_comm(broker_comm(identifier, "s"))
     path = socket_path(identifier)
     try:
         os.unlink(path)
@@ -121,7 +303,7 @@ def server(identifier, program, args):
     pid, master = pty.fork()
     if pid == 0:
         try:
-            os.execvp(program, [program] + args)
+            exec_agent(program, args, label, number, shim)
         except OSError as error:
             sys.stderr.write("broker: cannot run %s: %s\n" % (program, error))
             sys.stderr.flush()
@@ -268,6 +450,16 @@ def server(identifier, program, args):
             os.unlink(path)
         except FileNotFoundError:
             pass
+        if label_lock:
+            try:
+                os.unlink(label_lock)
+            except OSError:
+                pass
+        if number:
+            try:
+                os.unlink(process_binary_path(number))
+            except OSError:
+                pass
         debug("server stop")
 
 
@@ -316,6 +508,7 @@ def terminal_size(fallback_cols, fallback_rows):
 
 
 def client(identifier, program, args, cols, rows):
+    set_linux_comm(broker_comm(identifier, "c"))
     path = socket_path(identifier)
     debug("client start pid=%d argc=%d cols=%d rows=%d" % (os.getpid(), len(args), cols, rows))
     try:

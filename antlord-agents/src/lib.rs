@@ -1998,7 +1998,7 @@ fn append_panel_log(text: &str) {
         return;
     }
     let line: String = text.chars().take(500).collect();
-    let entry = format!("{} page {}", now_ms(), line);
+    let entry = format!("{} page {}", log_timestamp(), line);
     if !write_panel_log_lines(&[entry], 0) {
         if let Ok(mut pending) = PENDING_PANEL_LOG.lock() {
             pending.dropped += 1;
@@ -2016,7 +2016,7 @@ fn append_panel_debug(text: &str) {
         return;
     }
     let line: String = text.chars().take(500).collect();
-    let entry = format!("{} page {}", now_ms(), line);
+    let entry = format!("{} page {}", log_timestamp(), line);
     let flush = {
         let Ok(mut pending) = PENDING_PANEL_LOG.lock() else {
             return;
@@ -3289,6 +3289,31 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// 日志时间戳：固定 UTC+8，格式 yyyy-MM-dd hh:mm:ss。
+/// wasm 环境没有 chrono/本地时区，用 civil_from_days 算法把 epoch 秒换算成公历。
+fn log_timestamp() -> String {
+    const OFFSET_SECS: i64 = 8 * 3600;
+    let total_secs = (now_ms() / 1000) as i64 + OFFSET_SECS;
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02}")
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
