@@ -140,7 +140,7 @@ fn generate() -> Result<(), Error> {
     let mut req =
         HttpRequest::post(&endpoint, body.into_bytes()).header("Content-Type", "application/json");
     req = req.header("Authorization", &authorization);
-    req.timeout_ms = Some(50_000);
+    req.timeout_ms = Some(300_000);
     let _task = host::begin_task("正在生成提交信息", false);
     let response = host::fetch(&req)?;
     if !(200..300).contains(&response.status) {
@@ -211,9 +211,6 @@ fn is_loopback(url: &Url) -> bool {
 fn describe_changes(draft: &CommitDraft) -> Result<String, String> {
     if draft.changes.is_empty() {
         return Err("没有勾选任何改动，请先在提交面板勾选文件或代码块。".into());
-    }
-    if draft.changes.iter().any(|c| c.truncated) {
-        return Err("勾选的代码差异超过 IDE 的 1 MiB 限制，请减少本次选择后重试。".into());
     }
     let mut out = String::new();
     for c in &draft.changes {
@@ -421,7 +418,7 @@ mod tests {
         assert!(key_page(None).contains("未设置"));
     }
     #[test]
-    fn changes_only_include_draft_and_refuse_truncation() {
+    fn changes_only_include_draft() {
         let mut draft = CommitDraft {
             changes: vec![CommitChange {
                 repository: "/p".into(),
@@ -435,8 +432,6 @@ mod tests {
         let text = describe_changes(&draft).unwrap();
         assert!(text.contains("src/a.rs"));
         assert!(text.contains("+new business behavior"));
-        draft.changes[0].truncated = true;
-        assert!(describe_changes(&draft).is_err());
         draft.changes.clear();
         assert!(describe_changes(&draft).is_err());
     }

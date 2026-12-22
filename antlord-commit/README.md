@@ -6,7 +6,7 @@ OpenIDEA 插件：读取提交面板中当前勾选的文件/代码块差异，�
 
 - 在 Commit 工具窗口的提交信息工具栏提供「antlord-commit: 生成提交信息」按钮。
 - 只读取当前提交草稿中包含的改动，不会执行 git commit、push 或修改暂存区。
-- 支持文件级和代码块级选择；如果差异超过 OpenIDEA 提供的 1 MiB 上限，会停止并提示缩小选择。
+- 支持文件级和代码块级选择；差异超过 OpenIDEA 提供的 1 MiB 上限时按宿主截断后的内容继续生成。
 - 通过 revision 做并发保护：生成期间用户改了提交内容或勾选项时，不覆盖用户输入。
 - 支持 OpenAI Chat Completions 兼容接口。
 - 在 **Settings › Plugins › antlord-commit** 中配置 Base URL、模型、API Key、系统提示词和温度。

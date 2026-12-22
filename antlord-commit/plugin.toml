@@ -1,6 +1,6 @@
 id = "antlord.commit"
 name = "antlord-commit"
-version = "0.1.5"
+version = "0.1.11"
 description = "根据勾选的代码改动生成提交信息。"
 # 概览 / 新功能写成长文档（Markdown），只提供中文版，各语言界面统一显示这份内容。
 description-file = "docs/overview.md"
