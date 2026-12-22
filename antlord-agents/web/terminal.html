@@ -980,6 +980,7 @@
     try { message = JSON.parse(raw); } catch (_) { return; }
     // 侧边栏关闭会话时先通知页面主动结束 PTY，避免后台残留终端进程。
     if (message && message.op === "shutdown") {
+      flushPendingTextFiles(0);
       if (!state.ended) {
         // 显式关闭直接作废旧批次，不补发旧输出通知。
         state.ended = true;
@@ -1063,6 +1064,16 @@
     }
     if (message && message.op === "image-error") {
       toast(String(message.message || "粘贴图片失败。"), "error");
+      return;
+    }
+    if (message && message.op === "text-path" && typeof message.path === "string") {
+      pendingTextFiles.push(message.path);
+      sendInput(quotePath(message.path) + " ");
+      toast("已把粘贴文本保存为：" + message.path);
+      return;
+    }
+    if (message && message.op === "text-error") {
+      toast(String(message.message || "保存粘贴文本失败。"), "error");
       return;
     }
     if (message && message.op === "file-paths") {
@@ -1197,6 +1208,12 @@
         finish(null);
         return;
       }
+      if (state.launchPhase === "running") {
+        // 运行期错误（如输入超限）只提示，不结束已经在跑的会话。
+        setStatus(error, true);
+        toast(error, "error");
+        return;
+      }
       setStatus(error, true);
       finish(null);
     }
@@ -1309,11 +1326,36 @@
   let inputEscape = "";
   let inputSeq = "";
 
+  // 宿主 pty-input 单条上限和累计未写入上限都是 64 KiB：大段粘贴分片并限速发送，
+  // 避免单条被拒或累计超限导致宿主报错甚至终止 PTY 会话。
+  const INPUT_CHUNK = 16 * 1024;
+  const INPUT_CHUNK_DELAY_MS = 15;
+  const inputQueue = [];
+  let inputTimer = null;
+  const pumpInput = () => {
+    inputTimer = null;
+    if (state.ended || state.exiting) {
+      inputQueue.length = 0;
+      return;
+    }
+    while (inputQueue.length) {
+      const chunk = inputQueue.shift();
+      post({ op: "pty-input", sessionId: state.sid, data: encodeBrokerInput(chunk) });
+      recordInput(chunk);
+      if (inputQueue.length) {
+        inputTimer = window.setTimeout(pumpInput, INPUT_CHUNK_DELAY_MS);
+        return;
+      }
+    }
+  };
+
   // 发往 PTY 的用户输入统一出口：发出去的同时喂给历史解析器。
   const sendInput = (data) => {
-    if (state.ended || state.exiting) return;
-    post({ op: "pty-input", sessionId: state.sid, data: encodeBrokerInput(data) });
-    recordInput(data);
+    if (state.ended || state.exiting || !data) return;
+    for (let offset = 0; offset < data.length; offset += INPUT_CHUNK) {
+      inputQueue.push(data.slice(offset, offset + INPUT_CHUNK));
+    }
+    if (inputTimer === null) pumpInput();
   };
 
   const recordInput = (data) => {
@@ -1377,10 +1419,11 @@
         continue;
       }
       if (code === 0x03 || code === 0x15) {
-        // Ctrl-C / Ctrl-U：放弃当前正在输入的内容。
+        // Ctrl-C / Ctrl-U：放弃当前正在输入的内容，之前粘贴落盘的临时文件也立即清理。
         inputBuffer = "";
         inputPasting = false;
         inputEscape = "";
+        flushPendingTextFiles(0);
         continue;
       }
       if (code < 0x20) continue; // 其余控制键不进入命令文本
@@ -1389,6 +1432,7 @@
   };
 
   const commitInput = () => {
+    flushPendingTextFiles();
     const text = inputBuffer.trim();
     inputBuffer = "";
     inputPasting = false;
@@ -1850,6 +1894,23 @@
   const quotePath = (path) => (/\s/.test(path) ? '"' + path + '"' : path);
   // 一次粘贴里的图片文件：先等插件回文件路径，为空时再走图片落盘。
   let pendingPasteImage = null;
+  // 粘贴文本超过阈值时写入插件私有目录的临时文件，只把路径输入终端；
+  // 用户回车提交后延迟删除，给智能体留出读取时间。
+  const MAX_INLINE_PASTE = 8 * 1024;
+  const PENDING_TEXT_DELETE_DELAY_MS = 60000;
+  const pendingTextFiles = [];
+  const flushPendingTextFiles = (delayMs) => {
+    if (!pendingTextFiles.length) return;
+    const paths = pendingTextFiles.splice(0, pendingTextFiles.length);
+    const delay = typeof delayMs === "number" ? delayMs : PENDING_TEXT_DELETE_DELAY_MS;
+    if (delay <= 0) {
+      post({ op: "paste-cleanup", paths: paths });
+      return;
+    }
+    window.setTimeout(function () {
+      post({ op: "paste-cleanup", paths: paths });
+    }, delay);
+  };
   const insertFilePaths = (paths) => {
     const text = paths.map(quotePath).join(" ") + " ";
     sendInput(text);
@@ -1878,8 +1939,17 @@
     // 有的平台复制文件时只给出 Files 类型，拿不到具体 File 对象。
     const types = data.types || [];
     const hasFilesType = Array.prototype.indexOf.call(types, "Files") >= 0;
-    // 没有文件项就是普通文本粘贴，交给 xterm 自己处理。
-    if (!imageFile && !otherFile && !hasFilesType) return;
+    // 没有文件项就是普通文本粘贴：文本过大时写入临时文件、只粘贴文件路径。
+    if (!imageFile && !otherFile && !hasFilesType) {
+      const text = data.getData("text/plain") || "";
+      if (text.length > MAX_INLINE_PASTE) {
+        event.preventDefault();
+        event.stopPropagation();
+        post({ op: "paste-text", data: text });
+        toast("文本较大，正在保存为临时文件…");
+      }
+      return;
+    }
     // 拦掉默认行为，避免 xterm 也把这内容当文本插进去。
     event.preventDefault();
     event.stopPropagation();

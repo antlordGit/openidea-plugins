@@ -399,6 +399,21 @@ def linked_binary(command, label):
         return command
 
 
+def flush_input(master, pending):
+    """把待写输入写到智能体 PTY；非阻塞写可能只写一部分，剩余的留到下次。"""
+    while pending:
+        try:
+            written = os.write(master, pending)
+        except BlockingIOError:
+            return
+        except OSError:
+            pending.clear()
+            return
+        if written <= 0:
+            return
+        del pending[:written]
+
+
 def server(identifier, program, args, label_token=""):
     label, label_lock = acquire_process_label(identifier, label_token)
     shim = title_shim_file()
@@ -427,17 +442,21 @@ def server(identifier, program, args, label_token=""):
     client = None
     received = bytearray()
     output = bytearray()
+    pending_input = bytearray()
     alive = True
     linger_until = 0.0
     try:
         while True:
             readers = [server_socket]
+            writers = []
             if alive:
                 readers.append(master)
+                if pending_input:
+                    writers.append(master)
             if client is not None:
                 readers.append(client)
             try:
-                ready, _, _ = select.select(readers, [], [], 0.2)
+                ready, writable, _ = select.select(readers, writers, [], 0.2)
             except (OSError, ValueError):
                 break
             if server_socket in ready:
@@ -465,6 +484,8 @@ def server(identifier, program, args, label_token=""):
                         except OSError:
                             client.close()
                             client = None
+            if master in writable:
+                flush_input(master, pending_input)
             if alive and master in ready:
                 try:
                     data = os.read(master, 65536)
@@ -515,10 +536,8 @@ def server(identifier, program, args, label_token=""):
                     data = bytes(received[FRAME.size:FRAME.size + size])
                     del received[:FRAME.size + size]
                     if kind == ord("I"):
-                        try:
-                            os.write(master, data)
-                        except OSError:
-                            pass
+                        pending_input.extend(data)
+                        flush_input(master, pending_input)
                     elif kind == ord("R") and len(data) == 4:
                         cols, rows = struct.unpack(">HH", data)
                         set_size(master, cols, rows)

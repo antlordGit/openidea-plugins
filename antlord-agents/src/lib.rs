@@ -13,7 +13,7 @@ use openidea_plugin::host;
 use openidea_plugin::views::{
     Body, Button, TabPlacement, View, ViewEvent, Viewport, Views, WebTab, WebTabPatch,
 };
-use openidea_plugin::{Error, Event, Invocation, NotificationAction, NotificationLevel, Plugin, register_plugin};
+use openidea_plugin::{Context, Error, Event, Invocation, NotificationAction, NotificationLevel, Plugin, register_plugin};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -50,6 +50,14 @@ const ATTENTION_LIMIT: usize = 32;
 const COMPLETION_SUMMARY_LIMIT: usize = 120;
 /// 终端里粘贴图片时，图片先写进插件私有目录（不需要 fs.* 授权），再把路径输入终端。
 const MAX_PASTED_IMAGE_BYTES: usize = 8 << 20;
+/// 终端里粘贴的大段文本：写进插件私有目录的临时文本文件，再把路径输入终端。
+const PASTED_TEXT_PREFIX: &str = "pasted-text-";
+const MAX_PASTED_TEXT_BYTES: usize = 8 << 20;
+/// 每天清理一次遗留的粘贴文本临时文件。
+const PASTE_CLEANUP_TIMER: &str = "paste-cleanup-daily";
+const PASTE_CLEANUP_KEY: &str = "pasted-text:last-cleanup";
+const PASTE_CLEANUP_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
+const PASTE_TEXT_MAX_AGE_SECS: u64 = 24 * 60 * 60;
 /// macOS：用 JXA 读 NSPasteboard，能拿到全部被复制的文件 URL。
 /// AppleScript 的 `the clipboard as furl` 只拿第一个文件、`as list` 拿到的又是文件名字符串，
 /// 多选会漏；NSPasteboard 才是唯一可靠的来源。非文件剪贴板返回空。
@@ -373,6 +381,14 @@ struct BrokerQuit {
 }
 
 impl Plugin for AgentPanel {
+    fn activate(&mut self, _ctx: &Context) -> Result<(), Error> {
+        // 每天清理一次遗留的粘贴文本临时文件；activate 时先检查是否已到清理时间。
+        // 定时器会在有项目上下文的事件中执行遗留临时文件清理。
+        let _ = _ctx;
+        let _ = host::schedule(PASTE_CLEANUP_TIMER, PASTE_CLEANUP_INTERVAL_MS as u32);
+        Ok(())
+    }
+
     fn run_command(
         &mut self,
         id: &str,
@@ -423,6 +439,9 @@ impl Plugin for AgentPanel {
                     self.refocus_pending_terminal(ctx);
                 } else if id == PROBE_TIMER {
                     self.recover_unresponsive_terminal(ctx);
+                } else if id == PASTE_CLEANUP_TIMER {
+                    run_paste_cleanup_now(ctx);
+                    let _ = host::schedule(PASTE_CLEANUP_TIMER, PASTE_CLEANUP_INTERVAL_MS as u32);
                 }
                 continue;
             }
@@ -1037,6 +1056,27 @@ impl Views for AgentPanel {
                                     &reply.to_string(),
                                 );
                             }
+                            // 粘贴文本过大：落盘为临时文本文件，把路径回给终端页面输入到 PTY。
+                            Some("paste-text") => {
+                                let text = value["data"].as_str().unwrap_or_default();
+                                let reply = match save_pasted_text(&message.key, text, ctx) {
+                                    Ok(path) => json!({ "op": "text-path", "path": path }),
+                                    Err(error) => {
+                                        json!({ "op": "text-error", "message": error.to_string() })
+                                    }
+                                };
+                                let _ = host::post_tab_message(
+                                    WEB_TAB_ID,
+                                    &message.key,
+                                    &reply.to_string(),
+                                );
+                            }
+                            // 用户回车提交指令后，删除之前落盘的粘贴文本临时文件。
+                            Some("paste-cleanup") => {
+                                if let Some(paths) = value["paths"].as_array() {
+                                    cleanup_pasted_texts(ctx, paths);
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -1488,6 +1528,7 @@ impl AgentPanel {
     /// 宿主确认 Web Tab 被关闭：标记会话停止，并延迟清理透明代理会话。
     fn note_tab_closed(&mut self, key: &str, ctx: &Invocation) -> bool {
         self.schedule_broker_quit(key);
+        cleanup_session_pasted_texts(ctx, key);
         flush_panel_debug_log();
         mark_session_stopped(ctx, key)
     }
@@ -1882,6 +1923,38 @@ impl AgentPanel {
                     DIALOG,
                     &json!({ "op": "process-stopped", "status": status }).to_string(),
                 )
+            }
+            "list-pasted-files" => post_pasted_files(ctx, ""),
+            "delete-pasted-file" => {
+                let path = message["path"].as_str().unwrap_or_default().trim().to_owned();
+                if !pasted_text_path_valid(ctx, &path) {
+                    return post_dialog_error("无效的临时文件路径。");
+                }
+                if !remove_pasted_text_paths(ctx, &[path]) {
+                    return post_dialog_error("删除临时文件失败：需要授权一个本机 shell（zsh / bash / sh）。");
+                }
+                post_pasted_files(ctx, "已删除临时文件。")
+            }
+            "clear-pasted-files" => {
+                let files = pasted_text_files(ctx);
+                if files.is_empty() {
+                    return post_pasted_files(ctx, "没有需要清理的临时文件。");
+                }
+                if !host::confirm(
+                    "清理临时文件",
+                    &format!("确定要清理全部 {} 个临时文件吗？", files.len()),
+                )? {
+                    return host::post_view_message(
+                        DIALOG,
+                        &json!({ "op": "notice", "status": "已取消清理临时文件。", "tone": "ok" }).to_string(),
+                    );
+                }
+                let count = files.len();
+                let paths: Vec<String> = files.into_iter().map(|(path, _, _, _)| path).collect();
+                if !remove_pasted_text_paths(ctx, &paths) {
+                    return post_dialog_error("清理临时文件失败：需要授权一个本机 shell（zsh / bash / sh）。");
+                }
+                post_pasted_files(ctx, &format!("已清理全部 {count} 个临时文件。"))
             }
             "save" => {
                 let Some(list) = message["agents"].as_array() else {
@@ -2948,6 +3021,98 @@ fn save_pasted_image(_mime: &str, data: &str) -> Result<String, Error> {
     Ok(path)
 }
 
+/// 粘贴文本临时文件按会话隔离：文件名带会话 key 的短哈希，关闭会话时按它清理。
+fn pasted_text_session_token(key: &str) -> String {
+    format!("{:08x}", fnv1a(key.as_bytes()) as u32)
+}
+
+/// 当前工程的临时文件目录；没有打开工程时不创建文件。
+fn pasted_text_dir(ctx: &Invocation) -> Option<String> {
+    let root = project_root(ctx)?;
+    let separator = if root.contains('\\') { "\\" } else { "/" };
+    Some(format!("{root}{separator}.openidea"))
+}
+
+fn ensure_pasted_text_dir(ctx: &Invocation) -> Result<String, Error> {
+    let dir = pasted_text_dir(ctx).ok_or_else(|| "没有打开工程，无法保存临时文件。".to_owned())?;
+    let command = format!("mkdir -p {}", shell_quote(&dir));
+    if run_shell(&command).is_none() {
+        return Err("无法创建当前工程的 .openidea 目录，请检查 shell 权限。".into());
+    }
+    Ok(dir)
+}
+
+/// 粘贴的大段文本：写进当前工程 .openidea 的临时文本文件。
+fn save_pasted_text(key: &str, text: &str, ctx: &Invocation) -> Result<String, Error> {
+    if text.is_empty() { return Err("剪贴板里的文本是空的。".into()); }
+    if text.len() > MAX_PASTED_TEXT_BYTES {
+        return Err(format!("粘贴文本超过 {} MB，没有保存。", MAX_PASTED_TEXT_BYTES >> 20).into());
+    }
+    ensure_pasted_text_dir(ctx)?;
+    let root = project_root(ctx).unwrap_or_default();
+    let relative = format!(".openidea/{PASTED_TEXT_PREFIX}{}-{}.txt", pasted_text_session_token(key), new_id());
+    let Some(project) = ctx.project() else { return Err("没有打开工程，无法保存临时文件。".into()); };
+    project.write_file(&relative, text)?;
+    let separator = if root.contains('\\') { "\\" } else { "/" };
+    Ok(format!("{root}{separator}{relative}"))
+}
+
+fn pasted_text_path_valid(ctx: &Invocation, path: &str) -> bool {
+    let Some(dir) = pasted_text_dir(ctx) else { return false; };
+    let separator = if dir.contains('\\') { "\\" } else { "/" };
+    let prefix = format!("{dir}{separator}{PASTED_TEXT_PREFIX}");
+    let Some(name) = path.strip_prefix(&prefix) else { return false; };
+    !name.is_empty() && !name.contains('/') && !name.contains('\\') && !name.contains("..") && name.ends_with(".txt")
+}
+
+fn remove_pasted_text_paths(ctx: &Invocation, paths: &[String]) -> bool {
+    let mut command = String::new();
+    for path in paths {
+        if pasted_text_path_valid(ctx, path) { command.push_str(&format!("rm -f {} 2>/dev/null; ", shell_quote(path))); }
+    }
+    if command.is_empty() { return true; }
+    if run_shell(&command).is_none() { append_panel_log("paste text cleanup failed: shell unavailable"); return false; }
+    true
+}
+
+fn cleanup_pasted_texts(ctx: &Invocation, paths: &[Value]) {
+    let list: Vec<String> = paths.iter().filter_map(|path| path.as_str().map(str::to_owned)).collect();
+    remove_pasted_text_paths(ctx, &list);
+}
+
+/// 从当前工程 .openidea 目录列出粘贴文本临时文件。
+fn pasted_text_files(ctx: &Invocation) -> Vec<(String, String, u64, Option<u64>)> {
+    let Some(project) = ctx.project() else { return Vec::new(); };
+    let Some(root) = project_root(ctx) else { return Vec::new(); };
+    let output = run_shell(&format!("find {} -maxdepth 1 -type f -name '{}*.txt' -print", shell_quote(&format!("{root}/.openidea")), PASTED_TEXT_PREFIX)).unwrap_or_default();
+    let separator = if root.contains('\\') { "\\" } else { "/" };
+    output.lines().filter_map(|line| {
+        let path = line.trim().to_owned();
+        let name = path.rsplit(|c| c == '/' || c == '\\').next()?.to_owned();
+        if !name.starts_with(PASTED_TEXT_PREFIX) || !name.ends_with(".txt") || !pasted_text_path_valid(ctx, &path) { return None; }
+        let relative = format!(".openidea/{name}");
+        let stat = project.stat(&relative).ok();
+        Some((format!("{root}{separator}.openidea{separator}{name}"), name, stat.as_ref().map(|v| v.size).unwrap_or(0), stat.and_then(|v| v.modified)))
+    }).collect()
+}
+
+fn cleanup_session_pasted_texts(ctx: &Invocation, key: &str) {
+    let prefix = format!("{PASTED_TEXT_PREFIX}{}-", pasted_text_session_token(key));
+    let paths: Vec<String> = pasted_text_files(ctx).into_iter().filter(|(_, name, _, _)| name.starts_with(&prefix)).map(|(path, _, _, _)| path).collect();
+    if !paths.is_empty() { remove_pasted_text_paths(ctx, &paths); }
+}
+
+fn cleanup_stale_pasted_texts(ctx: &Invocation) {
+    let now_secs = now_ms() / 1000;
+    let paths: Vec<String> = pasted_text_files(ctx).into_iter().filter(|(_, _, _, modified)| !modified.is_some_and(|value| now_secs.saturating_sub(value) < PASTE_TEXT_MAX_AGE_SECS)).map(|(path, _, _, _)| path).collect();
+    if !paths.is_empty() { remove_pasted_text_paths(ctx, &paths); }
+}
+
+fn run_paste_cleanup_now(ctx: &Invocation) {
+    cleanup_stale_pasted_texts(ctx);
+    let _ = host::storage::set(PASTE_CLEANUP_KEY, &now_ms().to_string());
+}
+
 /// 按文件头识别图片格式，返回保存用的扩展名。
 fn image_extension(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
@@ -3057,6 +3222,63 @@ fn session_info_by_token() -> HashMap<String, (String, String)> {
         }
     }
     infos
+}
+
+/// 所有项目的会话按粘贴临时文件 token 索引到 (会话短号, 项目目录名, 智能体名称)。
+fn session_info_by_paste_token() -> HashMap<String, (String, String, String)> {
+    let Ok(keys) = host::storage::keys(SESSIONS_PREFIX) else {
+        return HashMap::new();
+    };
+    let mut infos = HashMap::new();
+    for key in keys {
+        let Ok(Some(raw)) = host::storage::get(&key) else {
+            continue;
+        };
+        let Ok(sessions) = serde_json::from_str::<Vec<Session>>(&raw) else {
+            continue;
+        };
+        for session in sessions {
+            let root = session.project_root.trim_end_matches(|c| c == '/' || c == '\\');
+            let project = root.rsplit(|c| c == '/' || c == '\\').next().unwrap_or_default();
+            infos.insert(
+                pasted_text_session_token(&session.key),
+                (
+                    format!("#{}", short_id(&session.id)),
+                    project.to_owned(),
+                    session.agent.clone(),
+                ),
+            );
+        }
+    }
+    infos
+}
+
+/// 回传临时文件列表给配置对话框：按修改时间倒序，附所属会话短号、项目和智能体。
+fn post_pasted_files(ctx: &Invocation, status: &str) -> Result<(), Error> {
+    let sessions = session_info_by_paste_token();
+    let mut files = pasted_text_files(ctx);
+    files.sort_by(|a, b| b.3.unwrap_or(0).cmp(&a.3.unwrap_or(0)));
+    let items: Vec<Value> = files
+        .into_iter()
+        .map(|(path, name, size, modified)| {
+            let rest = name.strip_prefix(PASTED_TEXT_PREFIX).unwrap_or_default();
+            let token = rest.split('-').next().unwrap_or_default();
+            let info = sessions.get(token);
+            json!({
+                "path": path,
+                "name": name,
+                "size": size,
+                "modified": modified.unwrap_or(0),
+                "session": info.map(|item| item.0.clone()).unwrap_or_default(),
+                "project": info.map(|item| item.1.clone()).unwrap_or_default(),
+                "agent": info.map(|item| item.2.clone()).unwrap_or_default(),
+            })
+        })
+        .collect();
+    host::post_view_message(
+        DIALOG,
+        &json!({ "op": "pasted-files", "items": items, "status": status }).to_string(),
+    )
 }
 
 /// 按 shell 规则拆分参数：空白分开，单/双引号保留空格，反斜杠转义。

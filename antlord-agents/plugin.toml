@@ -1,6 +1,6 @@
 id = "antlord.agent-panel"
 name = "antlord-agents"
-version = "0.2.0"
+version = "0.2.1"
 description = "侧边栏antlord-agents：为 Claude Code 等 CLI 智能体配置名称、命令、参数、触发消息通知和需要用户操作的关键字，一键打开终端启动，并按项目隔离管理会话；终端里还能放一条条可拖动排序的快捷指令。"
 # 概览 / 新功能写成长文档（Markdown），只提供中文版，各语言界面统一显示这份内容。
 description-file = "docs/overview.md"
@@ -18,7 +18,7 @@ activation = ["on-view:agent-sessions"]
 
 [capabilities]
 # storage: agents and sessions; project.read: project root, so sessions are kept per project.
-required = ["storage", "project.read"]
+required = ["storage", "project.read", "project.write"]
 # Web Tab 的 PTY 直接启动已获授权的智能体；未授权时 terminal.html 依次尝试这些 shell。
 optional = [
   # 终端页把全局搜索等 IDE 快捷键转给宿主执行（host::execute_command）。

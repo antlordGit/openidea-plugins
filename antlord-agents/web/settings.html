@@ -325,6 +325,7 @@
   <button class="tab" id="tab-quick" type="button" role="tab" aria-selected="false" data-tab="quick">配置快捷指令</button>
   <button class="tab" id="tab-log" type="button" role="tab" aria-selected="false" data-tab="log">日志</button>
   <button class="tab" id="tab-proc" type="button" role="tab" aria-selected="false" data-tab="proc">进程</button>
+  <button class="tab" id="tab-files" type="button" role="tab" aria-selected="false" data-tab="files">临时文件</button>
 </div>
 
 <div class="options">
@@ -396,6 +397,20 @@
   </div>
 </div>
 
+<div class="pane" id="pane-files" role="tabpanel">
+  <div class="agents">
+    <div class="card log-card">
+      <div class="log-title">粘贴文本临时文件</div>
+      <div class="log-desc" style="margin-top:0;margin-bottom:10px;">粘贴大段文本时生成的临时文件，标注所属会话、项目和智能体。可单独删除或一键清理全部。</div>
+      <div class="log-actions">
+        <button class="copy-btn" id="refresh-files" type="button">刷新</button>
+        <button class="copy-btn danger" id="clear-files" type="button">清理全部</button>
+      </div>
+    </div>
+    <div id="file-list"></div>
+  </div>
+</div>
+
 <footer>
   <span class="status" id="status"></span>
   <button class="action" id="add">＋ 添加智能体</button>
@@ -418,6 +433,7 @@
   var agents = [];
   var quick = [];
   var processes = [];
+  var pastedFiles = [];
   var processTimer = null;
   var processRefreshSilent = false;
   var loaded = false;
@@ -426,6 +442,7 @@
   var agentsEl = document.getElementById('agents');
   var quickEl = document.getElementById('quick');
   var processListEl = document.getElementById('process-list');
+  var fileListEl = document.getElementById('file-list');
   var statusEl = document.getElementById('status');
   var addEl = document.getElementById('add');
   var saveEl = document.getElementById('save');
@@ -521,6 +538,67 @@
   document.getElementById('stop-all-processes').addEventListener('click', function () {
     post({ op: 'stop-all-processes' });
     setStatus('正在停止全部进程…', '');
+  });
+
+  function formatBytes(size) {
+    var value = Number(size) || 0;
+    if (value < 1024) return value + ' B';
+    if (value < 1024 * 1024) return (value / 1024).toFixed(1) + ' KB';
+    return (value / (1024 * 1024)).toFixed(1) + ' MB';
+  }
+
+  function formatFileTime(seconds) {
+    var value = Number(seconds) || 0;
+    if (!value) return '';
+    var date = new Date(value * 1000);
+    var pad = function (n) { return n < 10 ? '0' + n : String(n); };
+    var now = new Date();
+    var sameDay = date.getFullYear() === now.getFullYear()
+      && date.getMonth() === now.getMonth()
+      && date.getDate() === now.getDate();
+    var time = pad(date.getHours()) + ':' + pad(date.getMinutes());
+    return sameDay ? time : (date.getMonth() + 1) + '-' + date.getDate() + ' ' + time;
+  }
+
+  function renderPastedFiles() {
+    fileListEl.textContent = '';
+    if (!pastedFiles.length) {
+      fileListEl.appendChild(element('div', 'nothing', '没有粘贴文本临时文件。'));
+      return;
+    }
+    var list = element('div', 'proc-list');
+    pastedFiles.forEach(function (file) {
+      var row = element('div', 'proc-row');
+      var nameEl = element('span', 'proc-name', file.session || file.name || '临时文件');
+      nameEl.title = file.path || file.name || '';
+      row.appendChild(nameEl);
+      if (file.project) row.appendChild(element('span', 'proc-project', file.project));
+      if (file.agent) row.appendChild(element('span', 'proc-agent', file.agent));
+      row.appendChild(element('span', 'proc-pid', formatBytes(file.size)));
+      var time = formatFileTime(file.modified);
+      if (time) row.appendChild(element('span', 'proc-elapsed', '修改 ' + time));
+      var remove = element('button', 'proc-stop', '删除');
+      remove.type = 'button';
+      remove.title = '删除 ' + (file.name || '临时文件');
+      remove.addEventListener('click', function () {
+        post({ op: 'delete-pasted-file', path: file.path });
+        setStatus('正在删除临时文件…', '');
+      });
+      row.appendChild(remove);
+      list.appendChild(row);
+    });
+    fileListEl.appendChild(list);
+  }
+
+  function loadPastedFiles() {
+    setStatus('正在读取临时文件…', '');
+    post({ op: 'list-pasted-files' });
+  }
+
+  document.getElementById('refresh-files').addEventListener('click', function () { loadPastedFiles(); });
+  document.getElementById('clear-files').addEventListener('click', function () {
+    post({ op: 'clear-pasted-files' });
+    setStatus('正在清理临时文件…', '');
   });
 
   function fillScrollback(message) {
@@ -880,7 +958,10 @@
   }
 
   function switchTab(name) {
-    currentTab = name === 'quick' ? 'quick' : (name === 'log' ? 'log' : (name === 'proc' ? 'proc' : 'agents'));
+    currentTab = name === 'quick' ? 'quick'
+      : (name === 'log' ? 'log'
+      : (name === 'proc' ? 'proc'
+      : (name === 'files' ? 'files' : 'agents')));
     Array.prototype.forEach.call(document.querySelectorAll('.tab'), function (tab) {
       var active = tab.getAttribute('data-tab') === currentTab;
       tab.classList.toggle('active', active);
@@ -890,13 +971,15 @@
     document.getElementById('pane-quick').classList.toggle('active', currentTab === 'quick');
     document.getElementById('pane-log').classList.toggle('active', currentTab === 'log');
     document.getElementById('pane-proc').classList.toggle('active', currentTab === 'proc');
-    addEl.style.display = (currentTab === 'log' || currentTab === 'proc') ? 'none' : '';
-    // 进程页没有可保存的设置，顶部回滚行数也与它无关；日志页同样不需要保存。
-    saveEl.style.display = (currentTab === 'log' || currentTab === 'proc') ? 'none' : '';
-    optionsEl.style.display = currentTab === 'proc' ? 'none' : '';
+    document.getElementById('pane-files').classList.toggle('active', currentTab === 'files');
+    addEl.style.display = (currentTab === 'log' || currentTab === 'proc' || currentTab === 'files') ? 'none' : '';
+    // 进程页和临时文件页没有可保存的设置，顶部回滚行数也与它们无关；日志页同样不需要保存。
+    saveEl.style.display = (currentTab === 'log' || currentTab === 'proc' || currentTab === 'files') ? 'none' : '';
+    optionsEl.style.display = (currentTab === 'proc' || currentTab === 'files') ? 'none' : '';
     if (currentTab === 'agents' || currentTab === 'quick') {
       addEl.textContent = currentTab === 'agents' ? '＋ 添加智能体' : '＋ 添加快捷指令';
     }
+    if (currentTab === 'files') loadPastedFiles();
     if (currentTab === 'proc') {
       loadProcesses();
       if (!processTimer) {
@@ -1064,6 +1147,11 @@
       } else if (message.op === 'process-stopped') {
         setStatus(message.status || '已停止进程。', 'ok');
         loadProcesses();
+      } else if (message.op === 'pasted-files') {
+        pastedFiles = Array.isArray(message.items) ? message.items : [];
+        renderPastedFiles();
+        if (message.status) setStatus(message.status, 'ok');
+        else setStatus('', '');
       } else if (message.op === 'error') {
         setStatus(message.message || '保存失败。', 'error');
       } else if (message.op === 'notice') {
@@ -1075,6 +1163,7 @@
   render();
   renderQuick();
   renderProcesses();
+  renderPastedFiles();
   post({ op: 'load' });
 })();
 </script>
