@@ -5,6 +5,7 @@
 //! 一个 Web Tab，页面内部实例化一个 PTY 并立即启动命令，同时在面板里记录一条会话。
 //! 会话按项目隔离：每个项目根目录一个存储桶。
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -258,6 +259,9 @@ struct TerminalTabParams {
     /// 透明 PTY 代理脚本路径。
     #[serde(default)]
     broker_script: String,
+    /// 面板显示的会话短号；代理用它给智能体进程命名（openidea-agents-<短号>）。
+    #[serde(default)]
+    label_token: String,
     /// 这个智能体的通知关键字（每行一个）；为空时终端页使用默认关键字。
     #[serde(default)]
     notify_pattern: String,
@@ -276,6 +280,9 @@ struct TerminalTabParams {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Session {
     id: String,
+    /// 所属项目根目录；旧会话为空，下次保存时按当前项目回填。
+    #[serde(default)]
+    project_root: String,
     /// 列表里的标题，固定为「新会话」。
     title: String,
     /// 智能体显示名。
@@ -1164,12 +1171,16 @@ impl AgentPanel {
         let action_pattern = session
             .map(|session| action_pattern_for_session(session, &configured_agents))
             .unwrap_or_default();
+        let label_token = session
+            .map(|session| short_id(&session.id))
+            .unwrap_or_else(|| label_token_for_key(key));
         let reply = json!({
             "op": "terminal-launch",
             "program": program,
             "args": args,
             "broker_id": broker_session_name(key),
             "broker_script": broker_script_file().unwrap_or_default(),
+            "label_token": label_token,
             "notify_pattern": notify_pattern,
             "action_pattern": action_pattern,
             "scrollback": load_scrollback(),
@@ -1264,6 +1275,7 @@ impl AgentPanel {
         let created_ms = now_ms();
         sessions.push(Session {
             id,
+            project_root: project_root(ctx).unwrap_or_default(),
             title: NEW_TITLE.to_owned(),
             agent: agent.name.clone(),
             icon: agent.icon.clone(),
@@ -1751,6 +1763,126 @@ impl AgentPanel {
                 ),
                 Err(error) => post_dialog_error(&format!("清除日志失败：{error}")),
             },
+            "list-processes" => match list_agent_processes() {
+                Some(mut items) => {
+                    let infos = session_info_by_token();
+                    for item in &mut items {
+                        let name = item["name"].as_str().unwrap_or_default().to_owned();
+                        let mut token = name.strip_prefix("openidea-agents-").unwrap_or_default();
+                        // 短号冲突时的 -2、-3 后缀去掉后再查会话信息。
+                        if !infos.contains_key(token) {
+                            if let Some((base, suffix)) = token.rsplit_once('-') {
+                                if !base.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+                                    token = base;
+                                }
+                            }
+                        }
+                        if let Some((project, agent)) = infos.get(token) {
+                            item["project"] = json!(project);
+                            item["agent"] = json!(agent);
+                        }
+                    }
+                    host::post_view_message(
+                        DIALOG,
+                        &json!({ "op": "processes", "items": items }).to_string(),
+                    )
+                }
+                None => post_dialog_error("读取进程列表失败：需要授权一个本机 shell（zsh / bash / sh）。"),
+            },
+            "stop-process" => {
+                let pid = message["pid"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| message["pid"].as_u64().map(|value| value.to_string()))
+                    .unwrap_or_default();
+                let pid = pid.trim();
+                let Some(items) = list_agent_processes() else {
+                    return post_dialog_error("停止进程失败：需要授权一个本机 shell（zsh / bash / sh）。");
+                };
+                // 只停止刚刚从 ps 里读到的进程，避免误杀同名的其他进程。
+                let Some(target) = items
+                    .into_iter()
+                    .find(|item| item["pid"].as_str() == Some(pid))
+                else {
+                    return post_dialog_error("进程不存在或不是 openidea-agents 进程，请刷新后重试。");
+                };
+                let name = target["name"].as_str().unwrap_or("openidea-agents");
+                if !host::confirm(
+                    "停止进程",
+                    &format!("确定要停止 {name}（PID {pid}）吗？\n终端里未保存的内容会丢失。"),
+                )? {
+                    return host::post_view_message(
+                        DIALOG,
+                        &json!({ "op": "notice", "status": "已取消停止进程。", "tone": "ok" }).to_string(),
+                    );
+                }
+                if run_shell(&format!("kill -9 {}", shell_quote(pid))).is_none() {
+                    return post_dialog_error("停止进程失败：需要授权一个本机 shell（zsh / bash / sh）。");
+                }
+                host::post_view_message(
+                    DIALOG,
+                    &json!({
+                        "op": "process-stopped",
+                        "status": format!("已停止 {name}（PID {pid}）。")
+                    })
+                    .to_string(),
+                )
+            }
+            "stop-all-processes" => {
+                let Some(items) = list_agent_processes() else {
+                    return post_dialog_error("读取进程列表失败：需要授权一个本机 shell（zsh / bash / sh）。");
+                };
+                if items.is_empty() {
+                    return host::post_view_message(
+                        DIALOG,
+                        &json!({ "op": "notice", "status": "没有需要停止的进程。", "tone": "ok" }).to_string(),
+                    );
+                }
+                let detail: Vec<String> = items
+                    .iter()
+                    .map(|item| {
+                        format!(
+                            "{}（PID {}）",
+                            item["name"].as_str().unwrap_or("openidea-agents"),
+                            item["pid"].as_str().unwrap_or_default()
+                        )
+                    })
+                    .collect();
+                let question = format!(
+                    "确定要停止全部 {} 个智能体进程吗？\n{}\n终端里未保存的内容会丢失。",
+                    items.len(),
+                    detail.join("\n")
+                );
+                if !host::confirm("停止全部进程", &question)? {
+                    return host::post_view_message(
+                        DIALOG,
+                        &json!({ "op": "notice", "status": "已取消停止全部进程。", "tone": "ok" }).to_string(),
+                    );
+                }
+                // PID 全部来自刚刚核对过的列表，逐个 kill，不引入列表外的进程。
+                let mut command = String::new();
+                for item in &items {
+                    let pid = item["pid"].as_str().unwrap_or_default().trim();
+                    if pid.is_empty() {
+                        continue;
+                    }
+                    command.push_str(&format!("kill -9 {} 2>/dev/null; ", shell_quote(pid)));
+                }
+                if command.is_empty() || run_shell(&command).is_none() {
+                    return post_dialog_error("停止进程失败：需要授权一个本机 shell（zsh / bash / sh）。");
+                }
+                let remaining = list_agent_processes().unwrap_or_default().len();
+                let stopped = items.len().saturating_sub(remaining);
+                let status = if remaining == 0 {
+                    format!("已停止全部 {stopped} 个进程。")
+                } else {
+                    format!("已停止 {stopped} 个进程，仍有 {remaining} 个在运行。")
+                };
+                host::post_view_message(
+                    DIALOG,
+                    &json!({ "op": "process-stopped", "status": status }).to_string(),
+                )
+            }
             "save" => {
                 let Some(list) = message["agents"].as_array() else {
                     return post_dialog_state("");
@@ -2088,17 +2220,30 @@ fn clear_panel_logs() -> Result<(), Error> {
 
 /// 结束某个透明代理会话；重复关闭或本来就没有会话时忽略错误。
 fn quit_broker_session(key: &str) {
-    let Some(script) = broker_script_file() else {
+    if let Some(script) = broker_script_file() {
+        let command = format!(
+            "python3 {} stop --id {}",
+            shell_quote(&script),
+            shell_quote(&broker_session_name(key))
+        );
+        if run_shell(&command).is_none() {
+            append_panel_log(&format!("broker stop failed key={key}"));
+        }
+    } else {
         append_panel_log(&format!("broker stop failed key={key}: script unavailable"));
+    }
+    // 兜底：broker 没连上、或智能体忽略 SIGTERM 时，按会话短号结束残留进程。
+    let token = label_token_for_key(key);
+    if token.is_empty() {
         return;
-    };
+    }
+    let name = format!("openidea-agents-{token}");
     let command = format!(
-        "python3 {} stop --id {}",
-        shell_quote(&script),
-        shell_quote(&broker_session_name(key))
+        "ps -Ao pid=,args= | awk -v n={} '$2 == n {{print $1}}' | while read p; do kill -9 \"$p\"; done",
+        shell_quote(&name)
     );
     if run_shell(&command).is_none() {
-        append_panel_log(&format!("broker stop failed key={key}"));
+        append_panel_log(&format!("fallback process kill failed key={key}"));
     }
 }
 
@@ -2127,6 +2272,7 @@ fn open_agent_terminal(
         quick_position: load_quick_position(),
         broker_id: broker_session_name(key),
         broker_script: broker_script_file().unwrap_or_default(),
+        label_token: label_token_for_key(key),
         notify_pattern: notify_pattern.trim().to_owned(),
         action_pattern: action_pattern.trim().to_owned(),
         scrollback: load_scrollback(),
@@ -2170,6 +2316,11 @@ fn session_tab_title(session: &Session) -> String {
 /// （id 是"毫秒时间戳 + 计数器"，直接取前几位在同一时间段内会撞号。）
 fn short_id(id: &str) -> String {
     format!("{:04x}", fnv1a(id.as_bytes()) as u16)
+}
+
+/// 终端会话 key（`agent-<id>`）对应的进程名短号，与面板显示的 `#短号` 一致。
+fn label_token_for_key(key: &str) -> String {
+    short_id(key.strip_prefix("agent-").unwrap_or(key))
 }
 
 /// 会话对应智能体的触发消息通知关键字；旧配置为空时终端页使用默认关键字。
@@ -2871,8 +3022,41 @@ fn load_sessions(ctx: &Invocation) -> Vec<Session> {
 fn save_sessions(ctx: &Invocation, sessions: &[Session]) -> Result<(), Error> {
     let root = project_root(ctx);
     let key = bucket_key(root.as_deref());
-    let raw = serde_json::to_string(sessions).map_err(|error| Error::Invalid(error.to_string()))?;
+    // 旧会话没有 project_root：在所属项目里保存时回填，进程列表才能显示项目。
+    let mut filled: Vec<Session> = sessions.to_vec();
+    if let Some(root) = &root {
+        for session in &mut filled {
+            if session.project_root.is_empty() {
+                session.project_root = root.clone();
+            }
+        }
+    }
+    let raw = serde_json::to_string(&filled).map_err(|error| Error::Invalid(error.to_string()))?;
     host::storage::set(&key, &raw)
+}
+
+/// 所有项目的会话按进程短号索引到 (项目目录名, 智能体名称)，供进程列表标注归属。
+fn session_info_by_token() -> HashMap<String, (String, String)> {
+    let Ok(keys) = host::storage::keys(SESSIONS_PREFIX) else {
+        return HashMap::new();
+    };
+    let mut infos = HashMap::new();
+    for key in keys {
+        let Ok(Some(raw)) = host::storage::get(&key) else {
+            continue;
+        };
+        let Ok(sessions) = serde_json::from_str::<Vec<Session>>(&raw) else {
+            continue;
+        };
+        for session in sessions {
+            let root = session.project_root.trim_end_matches(|c| c == '/' || c == '\\');
+            let name = root.rsplit(|c| c == '/' || c == '\\').next().unwrap_or_default();
+            if !name.is_empty() {
+                infos.insert(short_id(&session.id), (name.to_owned(), session.agent.clone()));
+            }
+        }
+    }
+    infos
 }
 
 /// 按 shell 规则拆分参数：空白分开，单/双引号保留空格，反斜杠转义。
@@ -3018,6 +3202,37 @@ fn run_shell(command: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// 列出名称以 openidea-agents- 开头的智能体进程：pid / 运行时长 / 进程名。
+/// 优先用代理脚本按记录的智能体 pid 匹配（兼容 codex 等 exec 后会改名的 CLI），
+/// 代理不可用或输出异常时回退到 ps 名称匹配。没有可用 shell 时返回 None。
+fn list_agent_processes() -> Option<Vec<Value>> {
+    if let Some(script) = broker_script_file() {
+        let command = format!("python3 {} list", shell_quote(&script));
+        if let Some(output) = run_shell(&command) {
+            if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(output.trim()) {
+                return Some(items);
+            }
+        }
+    }
+    let command = "ps -Ao pid=,etime=,args= | awk '$3 ~ /^openidea-agents-[A-Za-z0-9-]+$/ {printf \"%s\\t%s\\t%s\\n\", $1, $2, $3}'";
+    let output = run_shell(command)?;
+    Some(
+        output
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.split('\t');
+                let pid = parts.next()?.trim();
+                let elapsed = parts.next()?.trim();
+                let name = parts.next()?.trim();
+                if pid.is_empty() || name.is_empty() {
+                    return None;
+                }
+                Some(json!({ "pid": pid, "elapsed": elapsed, "name": name }))
+            })
+            .collect(),
+    )
 }
 
 /// 一次 shell 调用读完这一批会话各自的标题：`sid<TAB>title`。
@@ -3653,6 +3868,7 @@ mod host_tests {
     ) -> Session {
         Session {
             id: id.to_owned(),
+            project_root: String::new(),
             title: title.to_owned(),
             agent: "Claude Code".to_owned(),
             icon: "icons/claude.svg".to_owned(),

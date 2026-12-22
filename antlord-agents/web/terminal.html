@@ -396,7 +396,7 @@
 <script src="./addon-fit.js"></script>
 <script>
 (() => {
-  const state = { params: null, terminal: null, fit: null, sid: "main", shellIndex: -1, fallback: false, ended: false, exiting: false, ptyStarted: false, launchStarted: false, title: "", brokerId: "", brokerScript: "", launchPhase: "", launchProgram: "", launchArgs: [], launchRoute: "direct", shellScript: "", brokerRetries: 0, diagnosticLog: false, meter: null };
+  const state = { params: null, terminal: null, fit: null, sid: "main", shellIndex: -1, fallback: false, ended: false, exiting: false, ptyStarted: false, launchStarted: false, title: "", brokerId: "", brokerScript: "", labelToken: "", launchPhase: "", launchProgram: "", launchArgs: [], launchRoute: "direct", shellScript: "", brokerRetries: 0, diagnosticLog: false, meter: null };
   // 排空计数与可选诊断计数分开：自然退出等待已排队的 xterm 写入解析完再上报退出。
   const EXIT_DRAIN_TIMEOUT_MS = 2000;
   let pendingWrites = 0;
@@ -497,7 +497,8 @@
     const program = shellQuote(state.launchProgram);
     const jsonArgs = shellQuote(JSON.stringify(state.launchArgs));
     const dims = size || currentDimensions();
-    const tail = " client --id " + id + " --program " + program + " --args-json " + jsonArgs +
+    const label = /^[A-Za-z0-9_-]{1,32}$/.test(state.labelToken) ? " --label-token " + shellQuote(state.labelToken) : "";
+    const tail = " client --id " + id + " --program " + program + " --args-json " + jsonArgs + label +
       " --cols " + dims.cols + " --rows " + dims.rows;
     const tries = PYTHONS.map((item) => "command -v " + item + " >/dev/null 2>&1 && exec " + item + " " + script + tail);
     return tries.join("; ") + "; echo 'broker: 没有找到 python3，无法启动透明代理' >&2; exit 4";
@@ -1006,6 +1007,7 @@
       if (!state.launchStarted && state.params && typeof message.program === "string" && message.program.trim()) {
         if (typeof message.broker_id === "string") state.brokerId = message.broker_id;
         if (typeof message.broker_script === "string") state.brokerScript = message.broker_script;
+        if (typeof message.label_token === "string") state.labelToken = message.label_token;
         if (typeof message.notify_pattern === "string") setNotifyPattern(message.notify_pattern);
         if (typeof message.action_pattern === "string") setActionPattern(message.action_pattern);
         if (typeof message.diagnostic_log === "boolean") state.diagnosticLog = message.diagnostic_log;
@@ -2325,6 +2327,7 @@
     if (!state.params.program) { setStatus("缺少启动命令", true); return; }
     state.brokerId = typeof state.params.broker_id === "string" ? state.params.broker_id : "";
     state.brokerScript = typeof state.params.broker_script === "string" ? state.params.broker_script : "";
+    state.labelToken = typeof state.params.label_token === "string" ? state.params.label_token : "";
     // 不直接按页面缓存参数启动：跨窗口迁移可能重建 iframe，先让插件按会话 key
     // 选择原智能体的恢复参数，避免把迁移误变成一个新会话。
     post({

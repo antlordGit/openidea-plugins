@@ -98,7 +98,7 @@ def set_size(fd, cols, rows):
         pass
 
 
-def kill_child(pid, sig=signal.SIGTERM):
+def signal_child(pid, sig):
     try:
         os.killpg(pid, sig)
     except OSError:
@@ -106,6 +106,26 @@ def kill_child(pid, sig=signal.SIGTERM):
             os.kill(pid, sig)
         except OSError:
             pass
+
+
+def child_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def kill_child(pid, sig=signal.SIGTERM):
+    """先请求正常退出，1 秒内还没退出就强杀整个进程组。"""
+    signal_child(pid, sig)
+    if sig == signal.SIGKILL:
+        return
+    for _ in range(10):
+        if not child_alive(pid):
+            return
+        time.sleep(0.1)
+    signal_child(pid, signal.SIGKILL)
 
 
 def session_token(identifier):
@@ -118,12 +138,13 @@ def session_token(identifier):
 PROCESS_PREFIX = "openidea-agents-"
 
 
-def process_lock_path(number):
-    return os.path.join(tempfile.gettempdir(), ".%s%d.lock" % (PROCESS_PREFIX, number))
+def process_lock_path(label):
+    return os.path.join(tempfile.gettempdir(), ".%s.lock" % label)
 
 
-def process_binary_path(number):
-    return os.path.join(tempfile.gettempdir(), "%s%d" % (PROCESS_PREFIX, number))
+def process_binary_path(label):
+    """硬链接副本放在临时目录，文件名就是进程名（活动监视器按它显示）。"""
+    return os.path.join(tempfile.gettempdir(), label)
 
 
 def lock_owner_alive(pid):
@@ -140,36 +161,128 @@ def lock_owner_alive(pid):
     return True
 
 
-def acquire_process_label(identifier):
-    """按 1、2、3… 分配空闲编号做进程名，返回 (名称, 编号, 锁文件路径)。
+def lock_pids(lock_path):
+    """读锁文件：返回 (broker 进程 pid, 智能体进程 pid)。"""
+    try:
+        with open(lock_path, "r", encoding="utf-8") as handle:
+            parts = handle.read().strip().split()
+    except OSError:
+        return 0, 0
+    owner = int(parts[0]) if parts and parts[0].isdigit() else 0
+    agent = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+    return owner, agent
 
-    锁文件保证并发的多个会话拿到不同编号；异常退出留下的锁在下次遇到时按 pid 清理。
+
+def write_lock_pids(lock_path, owner, agent=0):
+    if not lock_path:
+        return
+    try:
+        with open(lock_path, "w", encoding="utf-8") as handle:
+            handle.write("%d %d" % (owner, agent))
+    except OSError:
+        pass
+
+
+def clean_label_token(token):
+    """只保留安全的 ASCII 字符，避免异常参数拼出奇怪的进程名或临时文件路径。"""
+    value = str(token or "").strip()
+    return "".join(ch for ch in value if ch.isascii() and (ch.isalnum() or ch in "-_"))[:32]
+
+
+def acquire_process_label(identifier, token=""):
+    """按会话短号分配进程名，返回 (名称, 锁文件路径)。
+
+    短号被仍在运行的会话占用时追加 -2、-3…；异常退出留下的锁在下次遇到时按 pid 清理。
     """
-    for number in range(1, 10000):
-        lock_path = process_lock_path(number)
+    base = clean_label_token(token) or session_token(identifier)
+    for attempt in range(1, 10000):
+        name = PROCESS_PREFIX + base + ("" if attempt == 1 else "-%d" % attempt)
+        lock_path = process_lock_path(name)
         try:
             fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
-            try:
-                with open(lock_path, "r", encoding="utf-8") as handle:
-                    owner = int(handle.read().strip() or "0")
-            except (OSError, ValueError):
-                owner = 0
+            owner, _ = lock_pids(lock_path)
             if owner and lock_owner_alive(owner):
                 continue
             try:
                 os.unlink(lock_path)
             except OSError:
                 pass
-            continue
+            # 锁已清理，重试同一个名字，不必浪费一个后缀。
+            try:
+                fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except OSError:
+                continue
         except OSError:
             break
         try:
-            os.write(fd, str(os.getpid()).encode("ascii"))
+            os.write(fd, ("%d 0" % os.getpid()).encode("ascii"))
         finally:
             os.close(fd)
-        return PROCESS_PREFIX + str(number), number, lock_path
-    return "", None, None
+        return name, lock_path
+    return "", None
+
+
+def ps_rows():
+    """返回 [(pid, 运行时长, args)]；拿不到 ps 时返回空列表。"""
+    try:
+        output = subprocess.check_output(
+            ["ps", "-Ao", "pid=,etime=,args="],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10,
+        )
+    except Exception:  # noqa: BLE001 - 任何 ps 失败都当作没有进程
+        return []
+    rows = []
+    for line in output.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        pid_text, elapsed, args = parts
+        if not pid_text.isdigit():
+            continue
+        rows.append((int(pid_text), elapsed, args))
+    return rows
+
+
+def list_processes():
+    """列出 openidea-agents-* 进程，输出 JSON 数组。
+
+    优先按锁文件记录的智能体 pid 匹配：有些 CLI（如 codex）会把 Node 包装进程
+    exec 成原生二进制，argv[0] 变成原生路径，仅靠进程名会漏掉。
+    """
+    rows = ps_rows()
+    by_pid = {pid: (elapsed, args) for pid, elapsed, args in rows}
+    found = {}
+    prefix_file = "." + PROCESS_PREFIX
+    try:
+        entries = sorted(os.listdir(tempfile.gettempdir()))
+    except OSError:
+        entries = []
+    for entry in entries:
+        if not entry.startswith(prefix_file) or not entry.endswith(".lock"):
+            continue
+        label = entry[1:-len(".lock")]
+        lock_path = os.path.join(tempfile.gettempdir(), entry)
+        owner, agent_pid = lock_pids(lock_path)
+        if not owner or not lock_owner_alive(owner):
+            continue
+        info = by_pid.get(agent_pid) if agent_pid else None
+        if info is None:
+            continue
+        found[agent_pid] = {"pid": str(agent_pid), "elapsed": info[0], "name": label}
+    # 没有 pid 映射的旧进程：按 argv[0] 名称兜底。
+    for pid, elapsed, args in rows:
+        if pid in found:
+            continue
+        token = args.split(None, 1)[0] if args else ""
+        base = os.path.basename(token.strip("\"'"))
+        if base.startswith(PROCESS_PREFIX):
+            found[pid] = {"pid": str(pid), "elapsed": elapsed, "name": base}
+    items = sorted(found.values(), key=lambda item: item["name"])
+    print(json.dumps(items))
+    return 0
 
 
 def broker_comm(identifier, role):
@@ -192,7 +305,7 @@ def set_linux_comm(name):
 
 TITLE_SHIM_NAME = "openidea-title-shim.js"
 # Node 智能体会调用 process.title 把进程名改成自己的品牌名（如 minimax-code），
-# 这里预加载脚本冻结 process.title，让进程管理器和 ps 保持 openidea-agents-N。
+# 这里预加载脚本冻结 process.title，让进程管理器和 ps 保持 openidea-agents-<会话短号>。
 TITLE_SHIM = (
     'const name = process.env.OPENIDEA_AGENT_NAME;\n'
     'if (name) {\n'
@@ -246,7 +359,7 @@ def read_shebang(path):
     return interpreter, rest
 
 
-def exec_agent(program, args, label, number, shim):
+def exec_agent(program, args, label, shim):
     """以自定义进程名启动智能体；脚本型命令直接经解释器启动以保留 argv[0]。"""
     if not label:
         os.execvp(program, [program] + args)
@@ -266,14 +379,14 @@ def exec_agent(program, args, label, number, shim):
     else:
         command = path
         argv = [label] + args
-    os.execvpe(linked_binary(command, number), argv, env)
+    os.execvpe(linked_binary(command, label), argv, env)
 
 
-def linked_binary(command, number):
-    """把可执行文件硬链接成 openidea-agents-N：活动监视器的进程名取文件名。"""
-    if not number:
+def linked_binary(command, label):
+    """把可执行文件硬链接成进程名：活动监视器的进程名取文件名。"""
+    if not label:
         return command
-    link = process_binary_path(number)
+    link = process_binary_path(label)
     try:
         target = os.path.realpath(command)
         try:
@@ -286,8 +399,8 @@ def linked_binary(command, number):
         return command
 
 
-def server(identifier, program, args):
-    label, number, label_lock = acquire_process_label(identifier)
+def server(identifier, program, args, label_token=""):
+    label, label_lock = acquire_process_label(identifier, label_token)
     shim = title_shim_file()
     set_linux_comm(broker_comm(identifier, "s"))
     path = socket_path(identifier)
@@ -303,11 +416,12 @@ def server(identifier, program, args):
     pid, master = pty.fork()
     if pid == 0:
         try:
-            exec_agent(program, args, label, number, shim)
+            exec_agent(program, args, label, shim)
         except OSError as error:
             sys.stderr.write("broker: cannot run %s: %s\n" % (program, error))
             sys.stderr.flush()
             os._exit(127)
+    write_lock_pids(label_lock, os.getpid(), pid)
     debug("server start pid=%d argc=%d" % (pid, len(args)))
     os.set_blocking(master, False)
     client = None
@@ -455,9 +569,9 @@ def server(identifier, program, args):
                 os.unlink(label_lock)
             except OSError:
                 pass
-        if number:
+        if label:
             try:
-                os.unlink(process_binary_path(number))
+                os.unlink(process_binary_path(label))
             except OSError:
                 pass
         debug("server stop")
@@ -475,7 +589,7 @@ def connect(path, timeout=5.0):
     raise RuntimeError("broker connection timed out")
 
 
-def start_server(identifier, program, args):
+def start_server(identifier, program, args, label_token=""):
     argv = [
         sys.executable,
         os.path.abspath(__file__),
@@ -487,6 +601,8 @@ def start_server(identifier, program, args):
         "--args-json",
         json.dumps(args),
     ]
+    if label_token:
+        argv += ["--label-token", label_token]
     subprocess.Popen(
         argv,
         stdin=subprocess.DEVNULL,
@@ -507,7 +623,7 @@ def terminal_size(fallback_cols, fallback_rows):
     return max(2, min(500, fallback_cols)), max(1, min(500, fallback_rows))
 
 
-def client(identifier, program, args, cols, rows):
+def client(identifier, program, args, cols, rows, label_token=""):
     set_linux_comm(broker_comm(identifier, "c"))
     path = socket_path(identifier)
     debug("client start pid=%d argc=%d cols=%d rows=%d" % (os.getpid(), len(args), cols, rows))
@@ -516,7 +632,7 @@ def client(identifier, program, args, cols, rows):
         debug("client attached to a running server")
     except RuntimeError:
         try:
-            start_server(identifier, program, args)
+            start_server(identifier, program, args, label_token)
             debug("client started a server")
         except OSError as error:
             log("client could not start a server: %s" % error)
@@ -705,25 +821,41 @@ def stop(identifier):
         sock.sendall(packet(ord("Q")))
         sock.close()
         debug("stop requested")
-    except RuntimeError:
-        pass
+        return 0
+    except (RuntimeError, OSError) as error:
+        log("stop failed: %s" % error)
+        sys.stderr.write("broker: stop request failed: %s\n" % error)
+        sys.stderr.flush()
+        return 1
 
 
 def main(argv):
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=["client", "server", "stop"])
-    parser.add_argument("--id", required=True)
+    parser.add_argument("mode", choices=["client", "server", "stop", "list"])
+    parser.add_argument("--id")
     parser.add_argument("--program")
     parser.add_argument("--args-json", default="[]")
+    parser.add_argument("--label-token", default="")
     parser.add_argument("--cols", type=int, default=100)
     parser.add_argument("--rows", type=int, default=28)
     parsed = parser.parse_args(argv)
+    if parsed.mode == "list":
+        return list_processes()
+    if not parsed.id:
+        parser.error("--id is required")
     if parsed.mode == "server":
-        server(parsed.id, parsed.program, json.loads(parsed.args_json))
+        server(parsed.id, parsed.program, json.loads(parsed.args_json), parsed.label_token)
         return 0
     if parsed.mode == "client":
-        return client(parsed.id, parsed.program, json.loads(parsed.args_json), parsed.cols, parsed.rows)
-    stop(parsed.id)
+        return client(
+            parsed.id,
+            parsed.program,
+            json.loads(parsed.args_json),
+            parsed.cols,
+            parsed.rows,
+            parsed.label_token,
+        )
+    return stop(parsed.id)
     return 0
 
 
