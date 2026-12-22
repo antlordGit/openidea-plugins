@@ -1295,7 +1295,9 @@
       return;
     }
     sendInput(CLEAR_KEYS);
-    sendInput(content);
+    // 快捷指令可能是多行文本：使用 bracketed paste，让 TUI 把换行保留为文本，
+    // 最后的回车再单独提交整条指令。
+    sendInput("\x1b[200~" + content + "\x1b[201~");
     // 命令文字和回车必须分开送达，否则 CLI 会把整段当成粘贴，\r 被插入成换行。
     // 这里不固定等 50ms：等 TUI 处理完输入并停止重绘（最近 100ms 没有新输出）后
     // 再单独送回车，避免它忙着重绘时把回车和文字读进同一批；最多等 800ms 兜底。
